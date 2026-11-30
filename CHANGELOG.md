@@ -2,6 +2,18 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [1.1.0] - 2026-12-01
+
+### Fixed
+- ACP turns that end without an answer after a denied or failed tool now report incomplete work. A missing tool receipt is reported as an unknown result, not a successful empty result: check what happened before retrying. Successful tool-only turns can still end without a closing message.
+- Token limits and upstream cancellations no longer appear as normal stops. The bridge does not start a queued follow-up prompt after an abnormal ending.
+
+### Changed
+- Enterprise account sign-in now takes place in a terminal on the DSH host. The web console prepares the isolated command and verifies the result; older clients can no longer start the interactive web wizard. Existing accounts and personal web OAuth are unchanged.
+- Native Windows hosts display a compatibility notice instead of offering an unusable enterprise login command. Windows browsers and SSH clients connected to a Linux DSH host are unaffected.
+- Removed the plugin-generated `default` account that implicitly borrowed ambient terminal/keyring `agy` logins. First-time setup now requires explicitly adding an account in **Accounts & Quotas** or configuring `accounts` in host configuration.
+- Upgrade behavior: existing managed accounts and manually configured host accounts (including an explicit host `default` entry) are preserved, and existing usage/session history keeps its original attribution. Rules using the automatic fallback strategy can still fall back to another available account; strict rules targeting the removed auto-generated `default` account must be re-selected in **Model Account Routing** and will not be switched to automatic.
+
 ## [1.0.1] - 2026-11-30
 
 ### Fixed
