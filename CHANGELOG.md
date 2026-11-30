@@ -2,6 +2,23 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [1.0.0] - 2026-11-30
+
+### Added
+- **Google Cloud / Gemini Enterprise (`oauth-business`) Account Onboarding & Web Wizard**:
+  - Added an isolated PTY-driven enterprise login wizard (`src/runtime/enterprise-pty-login.ts`, `src/runtime/account-login.ts`) supporting remote Linux/SSH servers without a local browser: automatically navigates `Use a Google Cloud project` -> `Continue with Google Cloud`, extracts the official GCP OAuth URL, handles multi-step `Subscriptions` selection (explicitly preventing accidental `Pay As You Go` selection), manual GCP Project ID + Region (`global` / `us` / `eu`) entry, and explicit license self-assignment confirmation.
+  - Added an isolated SSH terminal fallback workflow (`POST /accounts/manual-login/prepare` and `POST /accounts/refresh-auth`) so users can complete native `agy` sign-in inside an account-scoped isolated `HOME` and take over credentials with one click in the Web console.
+  - Upgraded the Web console Accounts panel (`src/client/accounts-panel.ts`, `src/client/account-card.ts`, `src/client/enterprise-login-state.ts`) with separate personal and enterprise onboarding buttons, multi-stage enterprise wizard UI, 409 state re-synchronization, account mode / GCP project / region / online verification badges, and privacy-safe SSE snapshot redaction.
+- **ACP `authenticate` & Per-Account Catalog Generation Isolation**:
+  - Added typed ACP `authenticate` support (`src/acp/protocol.ts`, `src/acp/client.ts`) scoped exclusively to `oauth-business` profiles, per-account generation fencing in `SessionPool` to discard stale catalog probes and prevent cross-account model/tier bleed, and distinct `verified` vs `local_only` verification states.
+- **Prompt Turn Diagnostics** (`src/acp/prompt-diagnostics.ts`):
+  - Added sanitized per-turn diagnostic logging for empty-stop / abnormal ACP completions to aid troubleshooting without exposing sensitive payloads.
+
+### Fixed
+- **Same-Email Personal & Enterprise Account Coexistence**: Managed accounts now distinguish `(email, authMethod, gcpProjectId)` so a personal account and an enterprise account sharing the same email never overwrite each other; re-login and manual takeover transactionally replace only credential files while preserving existing settings, native transcripts, and active preferred-account routing.
+- **Enterprise Quota Compatibility**: Disabled consumer-only direct quota probes for `oauth-business` accounts (`src/runtime/account-quota.ts`, `src/client/account-display.ts`) to avoid false cooldowns or errors.
+- **Subagent Workspace-Write Permission Boundary** (`src/runtime/permission-manager.ts`): Normalized path resolution and workspace-write confinement checks for delegated subagent tool operations.
+
 ## [0.10.1] - 2026-11-28
 
 ### Fixed
