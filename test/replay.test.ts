@@ -13,7 +13,7 @@ import { resolveConfig } from '../src/common/config.ts'
 import { policyKey } from '../src/runtime/permission-manager.ts'
 import { SessionIndex } from '../src/runtime/session-index.ts'
 import { AcpSessionPool } from '../src/runtime/session-pool.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 
 const file = (name: string) => fileURLToPath(new URL(`./fixtures/replay/${name}`, import.meta.url))
 const prompt = { sessionId: 's', prompt: [{ type: 'text' as const, text: 'fixture' }] }
@@ -201,8 +201,8 @@ for (const [fixture, via, title] of [['resume', 'resume', 'resumed title'], ['re
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const policy = { ...fakeHost.readPolicy('restore'), workspaceRoot: dir }
     const sessionIndex = new SessionIndex({ filePath: join(dir, 'index.json') })
-    sessionIndex.upsert({ dshSessionKey: 'restore', acpSessionId: 'saved', accountId: 'default', cwd: dir, policyFingerprint: policyKey(policy) })
-    const pool = new AcpSessionPool({ ...fakeHost, readPolicy: () => policy, getConfig: () => resolveConfig({ enabled: true }),
+    sessionIndex.upsert({ dshSessionKey: 'restore', acpSessionId: 'saved', accountId: FIXTURE_ACCOUNT_ID, cwd: dir, policyFingerprint: policyKey(policy) })
+    const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), readPolicy: () => policy, getConfig: () => resolveConfig({ enabled: true }),
       resolveBin: () => process.execPath, prepareArgv: async () => [process.execPath, file('peer.mjs'), file(`${fixture}.ndjson`)], sessionIndex })
     t.after(() => pool.dispose())
     const { session, created } = await pool.getOrCreateSession('restore', dir)

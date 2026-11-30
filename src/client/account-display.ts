@@ -186,7 +186,7 @@ export function formatAccountAuthOutcome(
   const label = account?.label || fallbackLabel
   const isBiz = (opts?.authMethod ?? account?.authMethod) === 'oauth-business'
   if (isBiz) {
-    if (account?.authVerification === 'verified') {
+    if (account?.authVerification === 'verified' && account.authStatus === 'logged_in') {
       if (opts?.isRefresh) {
         return `企业号「${label}」已在线验证并刷新模型列表。`
       }
@@ -195,10 +195,10 @@ export function formatAccountAuthOutcome(
         : `企业号「${label}」已在线验证并刷新模型列表。`
     }
     if (account?.authVerification === 'local_only') {
-      return `企业号「${label}」凭据已保存，在线验证待完成，可在卡片点击「刷新状态」重试。`
+      return `企业号「${label}」凭据已保存，在线验证待完成，可在卡片点击「刷新认证状态」重试。`
     }
     if (opts?.isRefresh) {
-      return `企业号「${label}」认证状态已刷新。`
+      return `企业号「${label}」尚未通过在线验证，请在终端完成登录后再刷新认证状态。`
     }
     return opts?.isNewAccount
       ? `企业号「${label}」已完成登录并设为当前使用账号。`

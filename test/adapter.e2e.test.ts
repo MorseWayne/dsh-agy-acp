@@ -1,8 +1,10 @@
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -41,6 +43,7 @@ function createHarness(overrides: Partial<Pick<SessionPoolDeps, 'accountProvider
   const runs = new AcpRunStore()
   const pool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     getConfig: () => cfg,
     resolveBin: () => FAKE_AGY_BIN,
     onPermission: async (req) => {
@@ -110,7 +113,7 @@ test('AcpAdapter.stream() reuses persistent ACP session across multi-turn conver
   }
 })
 
-test('empty tool turns keep stop semantics and report only redacted, per-prompt counts', async t => {
+test('empty incomplete tool turns surface an error and keep redacted, per-prompt counts', async t => {
   const logs: string[] = []
   const sessionKey = 'b7267ca7-7eeb-4174-af17-d886b420def0', model = 'gemini-4-neon'
   const readPolicy = (sessionId: string): SessionPolicy => ({ sessionId, workspaceRoot: process.cwd(), mode: 'workspace-write', preset: 'custom', approval: 'never' })
@@ -125,11 +128,15 @@ test('empty tool turns keep stop semantics and report only redacted, per-prompt 
   for (const stopReason of ['end_turn', 'stop']) {
     const result = await stream('EMPTY_STOP_DIAGNOSTIC PRIVATE_PROMPT ' + (stopReason === 'stop' ? 'NONSTANDARD_STOP' : ''))
     assert.equal(result.some(c => c.type === 'text-delta'), false)
-    assert.equal(result.find(c => c.type === 'finish')?.reason.kind, 'stop')
+    const finish = result.find(c => c.type === 'finish')
+    assert.equal(finish?.reason.kind, 'error')
+    assert.equal(finish?.reason.failure?.code, 'ACP_TOOL_INCOMPLETE')
+    assert.match(finish?.reason.failure?.message ?? '', /可能已经执行|may have (?:already )?(?:run|executed)/i)
     const warning = warnings().at(-1)
     const rec = runs.get(warning.runId)!
     assert.ok(rec?.isSettled)
-    assert.deepEqual(warning, { sessionKey, runId: rec.id, accountId: 'default', model, mode: 'workspace-write', preset: 'custom', approval: 'never',
+    const redactedAccountId = `hash:${createHash('sha256').update(FIXTURE_ACCOUNT_ID).digest('hex').slice(0, 12)}`
+    assert.deepEqual(warning, { sessionKey, runId: rec.id, accountId: redactedAccountId, model, mode: 'workspace-write', preset: 'custom', approval: 'never',
       stopReason, aborted: false, emptyConclusion: true, textChunks: 0, textChars: 0, textCharsSinceTool: 0, thoughtChunks: 1, thoughtChars: 'PRIVATE_THOUGHT'.length,
       nativeTools: 3, completed: 1, failed: 1, unfinished: 1, reverseMcpCalls: 0, permissionRequests: 3, allowed: 1, denied: 1, cancelled: 1,
       otherSelections: 0, lateUpdates: 0, lateActivityUpdates: 0, lateTextChars: 0 })
@@ -172,6 +179,164 @@ test('auxiliary tool diagnostics are opt-in and bounded without dropping streame
   assert.equal(summary.droppedToolFrames, 3) // excess IDs, not unique calls: repeated dropped frames count too
   assert.doesNotMatch(warnings[0]!, /private-/)
 })
+
+for (const [stopReason, kind] of [['max_tokens', 'max-tokens'], ['aborted', 'aborted']] as const) {
+  test(`terminal ACP stop reason without caller cancellation: ${stopReason}`, async t => {
+    const { adapter, pool } = createHarness()
+    t.after(() => pool.dispose())
+    const options = { provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: 'terminal-plain',
+      messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:plain-${stopReason}` }] }],
+    } as GenerateOptions
+    const stream = stopReason === 'max_tokens'
+      ? (await adapter.prepareCall(options.provider, options.model)).stream(options)
+      : adapter.stream(options)
+    const chunks = await collectChunks(stream)
+    assert.equal(chunks.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''), 'partial answer')
+    assert.deepEqual(chunks.filter(c => c.type === 'finish').map(c => c.reason.kind), [kind])
+  })
+}
+
+for (const { scenario, text, kind } of [
+  { scenario: 'denied', text: '', kind: 'error' },
+  { scenario: 'failed', text: 'I will check the fixture.', kind: 'error' },
+  { scenario: 'failed-with-answer', text: 'I will check the fixture.I could not read it; no changes were made.', kind: 'stop' },
+] as const) {
+  test(`terminal native tool evidence: ${scenario}`, async t => {
+    const { adapter, pool } = createHarness({
+      onPermission: async () => ({ outcome: { outcome: 'selected', optionId: 'reject' } }),
+    })
+    t.after(() => pool.dispose())
+    const success = t.mock.method(pool, 'reportAccountSuccess')
+    const failure = t.mock.method(pool, 'reportAccountFailure')
+    const chunks = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
+      sessionId: 'terminal-native', messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${scenario}` }] }],
+    } as GenerateOptions))
+    assert.equal(chunks.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''), text)
+    const finishes = chunks.filter(c => c.type === 'finish')
+    assert.deepEqual(finishes.map(c => c.reason.kind), [kind])
+    const reason = finishes[0]?.reason
+    assert.equal(reason && 'failure' in reason ? reason.failure?.code : undefined, kind === 'error' ? 'ACP_TOOL_INCOMPLETE' : undefined)
+    assert.equal(success.mock.callCount(), kind === 'stop' ? 1 : 0)
+    assert.equal(failure.mock.callCount(), 0)
+  })
+}
+
+for (const { scenario, kind, code } of [
+  { scenario: 'pending', kind: 'error', code: 'ACP_TOOL_RESULT_UNKNOWN' },
+  { scenario: 'nonzero-exit', kind: 'error', code: 'ACP_TOOL_INCOMPLETE' },
+  { scenario: 'end_turn', kind: 'stop', code: undefined },
+  { scenario: 'max_tokens', kind: 'max-tokens', code: undefined },
+  { scenario: 'aborted', kind: 'aborted', code: 'ABORTED' },
+  { scenario: 'max_turn_requests', kind: 'error', code: 'ACP_MAX_TURN_REQUESTS' },
+  { scenario: 'error', kind: 'error', code: 'ACP_PROMPT_ERROR' },
+  { scenario: 'unknown', kind: 'error', code: 'ACP_UNKNOWN_STOP_REASON' },
+  { scenario: 'missing', kind: 'error', code: 'ACP_UNKNOWN_STOP_REASON' },
+] as const) {
+  test(`terminal ACP result with a native mirror receipt: ${scenario}`, async t => {
+    const logs: string[] = []
+    const { adapter, pool, runs, mirrorTool, permissionLog } = createHarness({ log: msg => logs.push(msg) })
+    t.after(() => pool.dispose())
+    const sessionId = 'terminal-mirror', model = 'gemini-4-neon'
+    const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt')
+    const success = t.mock.method(pool, 'reportAccountSuccess')
+    const failure = t.mock.method(pool, 'reportAccountFailure')
+    const tools = [{ name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }]
+    const history: unknown[] = [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${scenario}` }] }]
+    const stream = () => collectChunks(adapter.stream({ provider: PROVIDER_ID, model, sessionId, tools,
+      messages: history } as unknown as GenerateOptions))
+    runs.beginHostTurn(sessionId, 1)
+    const first = await stream()
+    assert.equal(first.find(c => c.type === 'finish')?.reason.kind, 'tool-calls')
+    const call = first.find(c => c.type === 'block-end' && c.block.type === 'tool-call')
+    assert.ok(call?.type === 'block-end' && call.block.type === 'tool-call')
+    const args = JSON.parse(call.block.arguments)
+    const value = await mirrorTool.execute(args, { agent: { session: { id: sessionId } } } as ToolRunContext) as {
+      output: string; isError: boolean; exitCode?: number
+    }
+    const rendered = mirrorTool.output.render(args, value)
+    if (scenario === 'pending') {
+      assert.deepEqual(permissionLog, ['read_file']) // Approval is not an execution receipt.
+      assert.equal(value.isError, true)
+      assert.match(JSON.stringify(rendered), /unknown|unavailable|未知|不确定|未收到/i)
+      assert.doesNotMatch(JSON.stringify(rendered), /\(no output\)/)
+    } else if (scenario === 'nonzero-exit') {
+      assert.equal(value.isError, true)
+      assert.equal(value.exitCode, 1)
+    } else {
+      assert.equal(value.isError, false)
+      assert.equal(value.output, '(no output)') // A genuine completed call may have no output.
+    }
+    // The host executed the mirror action successfully; its inner ACP result can still be unknown.
+    history.push({ role: 'assistant', content: [call.block] }, { role: 'tool', toolCallId: call.block.id,
+      content: rendered, isError: false })
+    if (kind !== 'stop') {
+      history.push({ role: 'user', id: 'terminal-relay', source: { kind: 'agent-message' },
+        content: [{ type: 'text', text: 'Queued message must not start another prompt' }] })
+    }
+    const last = await stream()
+    const text = [...first, ...last].flatMap(c => c.type === 'text-delta' ? [c.text] : []).join('')
+    assert.equal(text, scenario === 'pending' || scenario === 'nonzero-exit' || scenario === 'end_turn' ? '' : 'partial answer')
+    const finishes = last.filter(c => c.type === 'finish')
+    assert.deepEqual(finishes.map(c => c.reason.kind), [kind])
+    const reason = finishes[0]?.reason
+    assert.equal(reason && 'failure' in reason ? reason.failure?.code : undefined, code)
+    if (scenario === 'unknown') assert.doesNotMatch(JSON.stringify(last), /PRIVATE_UNRECOGNIZED_REASON/)
+    if (scenario === 'pending' && reason?.kind === 'error') assert.match(reason.failure?.message ?? '', /核对|verify/i)
+    if (kind !== 'stop') assert.ok(logs.some(msg => msg.endsWith('route=continue delivery=queued')))
+    assert.equal(prompts.mock.callCount(), 1, 'must not replay the request or send the queued prompt')
+    assert.equal(success.mock.callCount(), kind === 'stop' ? 1 : 0)
+    assert.equal(failure.mock.callCount(), 0)
+  })
+}
+
+for (const { scenario, peer, step, code, accountCode } of [
+  { scenario: 'current TOS', peer: 'failed', step: 'TOS_VIOLATION', code: 'ACP_TOS_VIOLATION', accountCode: 'TOS_VIOLATION' },
+  { scenario: 'stale TOS', peer: 'failed', step: undefined, code: 'ACP_TOOL_INCOMPLETE', accountCode: undefined },
+  { scenario: 'current quota at unknown stop', peer: 'trajectory-unknown', step: 'reason:QUOTA_EXHAUSTED', code: 'QUOTA_EXHAUSTED', accountCode: 'QUOTA_EXHAUSTED' },
+] as const) {
+  test(`terminal ACP trusted trajectory: ${scenario}`, async t => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'agy-terminal-trajectory-'))
+    let db: DatabaseSync | undefined
+    t.after(() => {
+      db?.close()
+      rmSync(home, { recursive: true, force: true })
+    })
+    const env = { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: home }
+    const primary = 'trajectory-primary'
+    const accountProvider = new MultiAccountPool({ preferredAccountId: primary,
+      accounts: [primary, 'trajectory-backup'].map(id => ({ id, source: 'host', env })),
+    })
+    const { adapter, pool } = createHarness({ accountProvider })
+    t.after(() => pool.dispose())
+    const sessionId = 'terminal-trajectory', model = 'gemini-4-neon'
+    const { client, session } = await pool.getOrCreateSession(sessionId, process.cwd(), model)
+    assert.equal(pool.enabledAccountCount(), 2)
+    assert.equal(session.accountId, primary)
+    const directory = path.join(home, 'conversations')
+    mkdirSync(directory)
+    db = new DatabaseSync(path.join(directory, `${session.acpSessionId}.db`))
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)')
+    const insert = db.prepare('INSERT INTO steps (step_type, step_payload) VALUES (17, ?)')
+    insert.run(Buffer.from('TOS_VIOLATION')) // An old step is not evidence about this prompt.
+    const sessionPrompt = AcpClient.prototype.sessionPrompt
+    const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt', function (this: AcpClient, ...args: Parameters<typeof sessionPrompt>) {
+      // Adapter has already captured the watcher baseline, but the real peer has not replied.
+      if (this === client && step) insert.run(Buffer.from(step))
+      return sessionPrompt.apply(this, args)
+    })
+    const success = t.mock.method(pool, 'reportAccountSuccess')
+    const failure = t.mock.method(pool, 'reportAccountFailure')
+    const chunks = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model, sessionId,
+      messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${peer}` }] }],
+    } as GenerateOptions))
+    const finish = chunks.find(c => c.type === 'finish')
+    assert.equal(finish?.reason.kind, 'error')
+    assert.equal(finish?.reason.failure?.code, code)
+    assert.equal(prompts.mock.callCount(), 1, 'trusted health evidence must not replay an abnormal turn on the backup')
+    assert.equal(success.mock.callCount(), 0)
+    assert.deepEqual(failure.mock.calls.map(({ arguments: args }) => [args[0], args[3]?.code]), accountCode ? [[primary, accountCode]] : [])
+  })
+}
 
 async function assertMirrorContinuation(format: 'legacy' | 'tool role' | 'runtime-context' | 'time-context') {
   const { adapter, pool, mirrorTool, permissionLog } = createHarness()
@@ -437,7 +602,7 @@ for (const scenario of ['cached', 'error', 'cancelled', 'no-usage', 'transcript'
     const env = { ...process.env, HOME: appData, USERPROFILE: appData, ANTIGRAVITY_APP_DATA_DIR: appData, FAKE_TRANSCRIPT: withTranscript ? '1' : '0' }
     const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
     const { adapter, pool, runs, mirrorTool } = createHarness({
-      accountProvider: { acquire: async () => ({ accountId: 'default', env, release: () => {} }) },
+      accountProvider: createFixtureAccountProvider(env),
       onPermission: async ({ toolCall }) => {
         const gate = gates[Number(toolCall.toolCallId.split('-').at(-1))]
         assert.ok(gate)
@@ -1072,7 +1237,7 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
   // 1. Single account on HK: main chat & auxiliary call must spawn 0 subprocesses
   let launches = 0
   let currentCountry: 'HK' | 'US' = 'HK'
-  let fakeNow = 1_000_000
+  let fakeNow = Date.now()
   const cfg1 = resolveConfig({ enabled: true, geoFenceMode: 'block', requestTimeoutMs: 10_000 })
   const guard1 = new EgressGuard({
     now: () => fakeNow,
@@ -1087,6 +1252,7 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
   const runs1 = new AcpRunStore()
   const pool1 = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: new MultiAccountPool({ accounts: [{ id: FIXTURE_ACCOUNT_ID, source: 'host' }], now: () => fakeNow }),
     egressGuard: guard1,
     getConfig: () => cfg1,
     resolveBin: () => FAKE_AGY_BIN,
@@ -1126,7 +1292,7 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
 
     // 2. Switch VPN to US + manual check -> creates session; then TTL expires & drifts to HK -> reused session blocked locally!
     currentCountry = 'US'
-    await pool1.checkAccountEgress('default')
+    await pool1.checkAccountEgress(FIXTURE_ACCOUNT_ID)
     const turn1 = await collectChunks(
       adapter1.stream({
         provider: PROVIDER_ID,
@@ -1156,7 +1322,7 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
 
     // Switch back to US -> existing persistent session [sess_1] resumes at turn #2 (proving turn 2 never reached fake-agy!)
     currentCountry = 'US'
-    await pool1.checkAccountEgress('default')
+    await pool1.checkAccountEgress(FIXTURE_ACCOUNT_ID)
     const turn3 = await collectChunks(
       adapter1.stream({
         provider: PROVIDER_ID,
@@ -1197,7 +1363,7 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
 
     // 3b. Inline `⚠ FAILED_PRECONDITION (code 400)` with end_turn & zero usage (read-only sandbox fallback)
     //     also triggers runtime-400 circuit breaker and tears down the sticky process.
-    await pool1.checkAccountEgress('default')
+    await pool1.checkAccountEgress(FIXTURE_ACCOUNT_ID)
     const inlineGeoTurn = await collectChunks(
       adapter1.stream({
         provider: PROVIDER_ID,
@@ -1280,7 +1446,7 @@ for (const scenario of ['before grant', 'after grant', 'repeat exit', 'caller ca
     let oldApprovalClosed = false
     let approvalPolicy: 'ask' | 'never' = 'ask'
     const pool = new AcpSessionPool({
-      ...fakeHost, resolveBin: () => FAKE_AGY_BIN, getConfig: () => cfg,
+      ...fakeHost, accountProvider: createFixtureAccountProvider(), resolveBin: () => FAKE_AGY_BIN, getConfig: () => cfg,
       readPolicy: () => ({ sessionId, workspaceRoot: cwd, mode: 'workspace-write', preset: 'workspace-write', approval: approvalPolicy }),
       log: message => logs.push(message),
       async onPermission(_req, _key, signal) {
@@ -1395,6 +1561,7 @@ test('session/load preserves native context across idle and restart, retains the
   const sessionIndex1 = new SessionIndex({ filePath: indexFile })
   const pool1 = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     sessionIndex: sessionIndex1,
     getConfig: () => cfg,
     resolveBin: () => FAKE_AGY_BIN,
@@ -1469,6 +1636,7 @@ test('session/load preserves native context across idle and restart, retains the
   let coldProbes = 0
   const pool2 = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     sessionIndex: sessionIndex2,
     getConfig: () => cfg,
     resolveBin: () => FAKE_AGY_BIN,
@@ -1516,7 +1684,7 @@ test('session/load preserves native context across idle and restart, retains the
     const original = sessionIndex2.get('conv-load-1')
     assert.ok(original)
     assert.equal(original.acpSessionId, 'sess_1')
-    assert.equal(original.accountId, 'default')
+    assert.equal(original.accountId, FIXTURE_ACCOUNT_ID)
     process.env.FAKE_FAIL_SESSION_LOAD = 'erofs'
     const prepared = await prepare()
     await assert.rejects(collectChunks(prepared.stream(turnAfterRestart)), /EROFS/)
@@ -1564,7 +1732,7 @@ test('pool.dispose() during an in-flight turn reports a plugin reload reason ins
   const logs: string[] = []
   const cfg = resolveConfig({ enabled: true, requestTimeoutMs: 10_000 })
   const runs = new AcpRunStore()
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => cfg, resolveBin: () => FAKE_AGY_BIN, log: m => logs.push(m) })
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => cfg, resolveBin: () => FAKE_AGY_BIN, log: m => logs.push(m) })
   const adapter = new AcpAdapter({ getConfig: () => cfg, pool, runs })
   const chunks: StreamChunk[] = []
   let thrown: unknown

@@ -25,7 +25,7 @@ import {
   validateProxyUrl,
 } from '../src/common/account-validation.ts'
 import { resolveConfig } from '../src/common/config.ts'
-import type { AccountHealthSnapshot, StatusSnapshot } from '../src/common/types.ts'
+import { PROVIDER_ID, type AccountHealthSnapshot, type AccountLoginSessionSnapshot, type PluginConfig, type StatusSnapshot } from '../src/common/types.ts'
 import { AccountsPanel } from '../src/client/accounts-panel.ts'
 import { EnvSetupBanner } from '../src/client/env-setup-banner.ts'
 import { AccountLoginManager } from '../src/runtime/account-login.ts'
@@ -66,12 +66,44 @@ function postJsonTo(routes: ReadonlyMap<string, ExactRouteSpec['handler']>) {
   }
 }
 
+function mountFixturePlugin(cleanups: Array<() => void>, config: Partial<PluginConfig> = {}) {
+  const peer = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
+  const routes = new Map<string, ExactRouteSpec['handler']>()
+  const launchPolicies: string[] = []
+  let adapter: AcpAdapter | undefined
+  const services = new Map<string, unknown>([
+    ['connection', { requestRejection: () => undefined }],
+    ['webServer', { register: (s: ExactRouteSpec) => { routes.set(s.path, s.handler); return () => routes.delete(s.path) } }],
+    ['llm', { registerAdapter: (_ids: string[], value: AcpAdapter) => { adapter = value } }],
+  ])
+  const host = {
+    get: (id: string) => services.get(id),
+    inject: (ids: string[], setup: (ctx: unknown) => void | (() => void)) => {
+      if (!ids.every(k => services.has(k))) return
+      const close = setup(host)
+      if (close) cleanups.push(close)
+    },
+    agents: { get: (id: string) => ({ session: { id } }) },
+    sandboxPolicy: { resolve: ({ session }: { session: { id: string } }) => fakeHost.readPolicy(session.id) },
+    permissionPresets: { current: () => 'danger-full-access' }, approval: { overrideOf: () => 'never' },
+    sandbox: { confine: async (argv: string[], policy: { sessionId: string }) => {
+      assert.equal(argv[0], peer)
+      launchPolicies.push(policy.sessionId)
+      return { argv, enforcement: 'full' }
+    } },
+    effect: (setup: () => () => void) => cleanups.push(setup()), on: () => {}, emit: () => {},
+  }
+  apply(host as unknown as Parameters<typeof apply>[0], { agyBin: peer, geoFenceMode: 'off', ...config })
+  assert.ok(adapter)
+  const invoke = postJsonTo(routes)
+  return { adapter, launchPolicies, post: (body: Record<string, unknown>, route: string) => invoke(`/plugins/agy-acp/${route}`, body) }
+}
+
 test('plugin HTTP config replaces routes atomically, persists a clear across restart, and resets to host routing', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-route-http-'))
   const paths = { DSH_AGY_ACP_CONFIG_PATH: 'config.json', DSH_AGY_ACP_SESSIONS_PATH: 'sessions.json',
     DSH_AGY_ACP_ACCOUNTS_PATH: 'accounts.json', DSH_AGY_ACP_USAGE_PATH: 'usage.json' }
   const oldEnv = Object.fromEntries(Object.keys(paths).map(k => [k, process.env[k]]))
-  const peer = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
   const model = 'gemini-4-neon'
   const hostRule = { families: { 'gemini-pro': { accountId: 'two' } } }
   const persistedRule = { models: { [model]: { accountId: 'one' } } }
@@ -79,33 +111,12 @@ test('plugin HTTP config replaces routes atomically, persists a clear across res
   const dispose = () => { while (cleanups.length) cleanups.pop()!() }
   let turn = 0
   const mount = async () => {
-    const routes = new Map<string, ExactRouteSpec['handler']>()
-    let adapter!: AcpAdapter
-    const services = new Map<string, unknown>([
-      ['connection', { requestRejection: () => undefined }],
-      ['webServer', { register: (s: ExactRouteSpec) => { routes.set(s.path, s.handler); return () => routes.delete(s.path) } }],
-      ['llm', { registerAdapter: (_ids: string[], a: AcpAdapter) => { adapter = a } }],
-    ])
-    const host = {
-      get: (id: string) => services.get(id),
-      inject: (ids: string[], setup: (ctx: unknown) => void | (() => void)) => {
-        if (!ids.every(k => services.has(k))) return
-        const close = setup(host)
-        if (close) cleanups.push(close)
-      },
-      agents: { get: (id: string) => ({ session: { id } }) },
-      sandboxPolicy: { resolve: ({ session }: { session: { id: string } }) => fakeHost.readPolicy(session.id) },
-      permissionPresets: { current: () => 'danger-full-access' }, approval: { overrideOf: () => 'never' },
-      sandbox: { confine: async (argv: string[]) => { assert.equal(argv[0], peer); return { argv, enforcement: 'full' } } },
-      effect: (setup: () => () => void) => cleanups.push(setup()), on: () => {}, emit: () => {},
-    }
-    apply(host as unknown as Parameters<typeof apply>[0], { agyBin: peer, geoFenceMode: 'off',
+    const { adapter, post } = mountFixturePlugin(cleanups, {
       modelAccountRouting: hostRule, accounts: ['one', 'two'].map(id => ({ id, homeDir: path.join(dir, id), env: { FAKE_ACCOUNT_TAG: id } })),
     })
-    await adapter.listModels('antigravity-acp') // protocol barrier for the initial catalog probe
-    const post = postJsonTo(routes)
+    await adapter.listModels(PROVIDER_ID) // protocol barrier for the initial catalog probe
     return {
-      post: (data: Record<string, unknown>, route = 'config') => post(`/plugins/agy-acp/${route}`, data),
+      post: (data: Record<string, unknown>, route = 'config') => post(data, route),
       run: async () => {
         let text = ''
         for await (const c of adapter.stream({ provider: 'antigravity-acp', sessionId: `chat-${++turn}`, model,
@@ -151,6 +162,72 @@ test('plugin HTTP config replaces routes atomically, persists a clear across res
   }
 })
 
+test('plugin starts without discovery, completes first personal login, then returns to empty after deleting it', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-first-login-http-'))
+  const cleanups: Array<() => void> = []
+  t.after(() => {
+    while (cleanups.length) cleanups.pop()!()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const env = { FAKE_ALLOW_OAUTH_FIXTURE: '1', ...Object.fromEntries(
+    ['CONFIG', 'SESSIONS', 'ACCOUNTS', 'USAGE'].map(k => [`DSH_AGY_ACP_${k}_PATH`, path.join(dir, `${k.toLowerCase()}.json`)]),
+  ) }
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key]
+    process.env[key] = value
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old })
+  }
+  const refresh = t.mock.method(AcpSessionPool.prototype, 'refreshModels')
+  const { adapter, launchPolicies, post } = mountFixturePlugin(cleanups)
+  assert.equal(refresh.mock.callCount(), 0, 'startup must not even request model discovery')
+  assert.deepEqual(await adapter.listModels(PROVIDER_ID), [])
+  assert.deepEqual(launchPolicies, [])
+  for (const route of ['select', 'update', 'remove', 'login/start']) {
+    const absent = await post({ accountId: DEFAULT_ACCOUNT_ID, enabled: false }, `accounts/${route}`)
+    assert.equal(absent.statusCode, 404, route)
+  }
+  assert.deepEqual(await adapter.listModels(PROVIDER_ID), [])
+  assert.deepEqual(launchPolicies, [], 'unknown legacy account actions must not spawn a helper')
+
+  const started = await post({}, 'accounts/login/start')
+  assert.equal(started.statusCode, 200, JSON.stringify(started.json.error))
+  const login = started.json.login as AccountLoginSessionSnapshot
+  assert.equal(login.isNewAccount, true)
+  assert.equal(login.state, 'awaiting_code')
+  assert.match(login.accountId, /^pending-/)
+  assert.deepEqual((started.json.status as StatusSnapshot).accounts, [])
+  assert.deepEqual(launchPolicies, [], 'the login is separate from ACP model discovery')
+
+  const finished = await post({ loginId: login.loginId, stepVersion: login.stepVersion, code: 'fixture-login-code' }, 'accounts/login/code')
+  assert.equal(finished.statusCode, 200, JSON.stringify(finished.json.error))
+  assert.equal((finished.json.login as AccountLoginSessionSnapshot).state, 'succeeded')
+  const status = finished.json.status as StatusSnapshot
+  assert.equal(status.accounts.length, 1)
+  const [created] = status.accounts
+  assert.equal(created!.email, 'first@example.test')
+  assert.equal(created!.source, 'managed')
+  assert.equal(created!.authStatus, 'logged_in')
+  assert.equal(status.preferredAccountId, created!.id)
+  assert.ok((await adapter.listModels(PROVIDER_ID)).length > 0)
+  const launches = launchPolicies.length
+  assert.ok(launches > 0, 'discovery runs after first real login')
+
+  const removed = await post({ accountId: created!.id, purgeData: true }, 'accounts/remove')
+  assert.equal(removed.statusCode, 200)
+  const empty = removed.json.status as StatusSnapshot
+  assert.deepEqual(empty.accounts, [])
+  assert.deepEqual(empty.models, [])
+  assert.equal(empty.preferredAccountId, null)
+  assert.deepEqual(await adapter.listModels(PROVIDER_ID), [])
+  assert.equal(launchPolicies.length, launches, 'removing the last account does not launch a new probe')
+  const reloaded = new AccountStore()
+  assert.deepEqual(reloaded.listManaged(), [])
+  assert.equal(reloaded.getPreferredAccountId(), null)
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(AccountsPanel, { ...empty, applyStatus() {} }))
+  assert.match(html, /尚未添加账号/)
+  assert.doesNotMatch(html, /agy-acp-account-card|value="default"/)
+})
+
 test('account validation enforces safe IDs, proxy protocols, redaction, and login code bounds', () => {
   assert.equal(slugifyAccountId('Primary US Account'), 'primary-us-account')
   assert.equal(slugifyAccountId('主力账号', '9a2b'), 'acct-9a2b')
@@ -187,7 +264,8 @@ test('AccountStore persists managed accounts atomically with 0600 mode, isolated
   const accountsRootDir = path.join(dir, 'accounts')
   try {
     const store = new AccountStore({ filePath, accountsRootDir })
-    assert.deepEqual(store.load(), { accounts: [], defaultAccountEnabled: true })
+    assert.deepEqual(store.load(), { accounts: [] })
+    assert.deepEqual(store.buildEffectiveProfiles(), [])
 
     const created = store.addAccount({ label: 'US Main', proxyUrl: 'http://127.0.0.1:7890' })
     assert.equal(created.id, 'us-main')
@@ -205,12 +283,12 @@ test('AccountStore persists managed accounts atomically with 0600 mode, isolated
     assert.equal(existsSync(home1), true)
     assert.equal(hasLocalOAuthTokenFile(home1), false)
 
-    // Effective profiles keep default machine profile + host profiles + managed isolated profiles
-    const hostProfiles = [{ id: 'host-one', label: '宿主账号', homeDir: path.join(dir, 'host-home') }]
+    // The name default is allowed for an explicit host profile, not an implicit machine account.
+    const hostProfiles = [{ id: DEFAULT_ACCOUNT_ID, label: '宿主账号', homeDir: path.join(dir, 'host-home') }]
     const effective = store.buildEffectiveProfiles(hostProfiles)
     assert.deepEqual(
       effective.map((p) => `${p.id}:${p.source}`),
-      ['default:default', 'host-one:host', 'us-main:managed', 'us-main-2:managed'],
+      ['default:host', 'us-main:managed', 'us-main-2:managed'],
     )
     const managedProfile = effective.find((p) => p.id === 'us-main')!
     assert.equal(managedProfile.env?.HTTPS_PROXY, 'http://127.0.0.1:7890')
@@ -228,15 +306,14 @@ test('AccountStore persists managed accounts atomically with 0600 mode, isolated
     symlinkSync(tokenFile, symlinkToken)
     assert.equal(hasLocalOAuthTokenFile(home2), false)
 
-    // Toggle default account disabled & update managed account proxy
-    store.updateAccount({ accountId: DEFAULT_ACCOUNT_ID, enabled: false })
-    assert.equal(store.isDefaultAccountEnabled(), false)
+    // A host-provided record is not a writable managed account.
+    assert.throws(() => store.updateAccount({ accountId: DEFAULT_ACCOUNT_ID, enabled: false }))
+    assert.deepEqual(store.buildEffectiveProfiles(hostProfiles)[0], { ...hostProfiles[0], source: 'host' })
     store.updateAccount({ accountId: 'us-main', label: '主力号 US', proxyUrl: '' })
 
     // Reload from disk verifies durability
     const reloaded = new AccountStore({ filePath, accountsRootDir })
     const loaded = reloaded.load()
-    assert.equal(loaded.defaultAccountEnabled, false)
     assert.equal(loaded.accounts[0]?.label, '主力号 US')
     assert.equal(loaded.accounts[0]?.proxyUrl, undefined)
 
@@ -282,25 +359,25 @@ test('OAuth readiness and identity accept the CLI token path but reject symlinke
   assert.equal(fetcher.mock.callCount(), 0)
 })
 
-test('the first OAuth onboarding persists the new preference and disables the default account', t => {
+test('the first OAuth onboarding starts from no accounts and persists the new managed preference', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-first-oauth-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const options = { filePath: path.join(dir, 'accounts.json'), accountsRootDir: path.join(dir, 'accounts') }
   const store = new AccountStore(options)
   assert.deepEqual(store.listManaged(), [])
-  assert.equal(store.isDefaultAccountEnabled(), true)
+  assert.deepEqual(store.buildEffectiveProfiles(), [])
   assert.equal(store.getPreferredAccountId(), null)
 
   const pending = store.preparePendingAccountHome('first-login')
   writeFileSync(path.join(pending, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
     JSON.stringify({ token: { access_token: 'fixture-first-login' } }), { mode: 0o600 })
   const committed = store.commitPendingAccount({ pendingId: 'first-login', email: 'first@example.com' })
-  assert.equal(store.isDefaultAccountEnabled(), false)
+  assert.deepEqual(store.buildEffectiveProfiles().map(a => [a.id, a.source]), [[committed.id, 'managed']])
   assert.equal(store.getPreferredAccountId(), committed.id)
 
   const reloaded = new AccountStore(options)
   assert.deepEqual(reloaded.listManaged(), [committed])
-  assert.equal(reloaded.isDefaultAccountEnabled(), false)
+  assert.deepEqual(reloaded.buildEffectiveProfiles().map(a => a.id), [committed.id])
   assert.equal(reloaded.getPreferredAccountId(), committed.id)
 })
 
@@ -316,7 +393,7 @@ test('MultiAccountPool.syncProfiles hot-updates accounts while preserving live q
 
     pool.reportFailure(a1.id, 'claude-sonnet', 'HTTP 429 rate limit')
     const lease = await pool.acquire('sess-1', 'gemini-4-neon')
-    assert.ok(lease.accountId)
+    assert.equal(lease.accountId, a1.id)
 
     // Add second account and update label of first while lease is live
     store.addAccount({ label: 'Account Two', id: 'acct-2' })
@@ -324,7 +401,7 @@ test('MultiAccountPool.syncProfiles hot-updates accounts while preserving live q
     pool.syncProfiles(store.buildEffectiveProfiles())
 
     const snaps = pool.getHealthSnapshots()
-    assert.deepEqual(snaps.map((s) => s.id), ['default', 'acct-1', 'acct-2'])
+    assert.deepEqual(snaps.map((s) => s.id), ['acct-1', 'acct-2'])
     const snap1 = snaps.find((s) => s.id === 'acct-1')!
     assert.equal(snap1.label, '主力一号')
     assert.equal(snap1.proxyDisplay, 'http://***@127.0.0.1:7890')
@@ -488,20 +565,22 @@ test('HTTP routes expose env check/install, managed account CRUD, and login flow
 
     const invoke = postJsonTo(routes)
 
-    const added = await invoke('/plugins/agy-acp/accounts/add', { label: 'JP Backup', proxyUrl: 'http://127.0.0.1:7891' })
-    assert.equal(added.statusCode, 200)
-    assert.equal((added.json.account as { id: string }).id, 'jp-backup')
-    assert.equal(((added.json.status as StatusSnapshot).accounts).length, 2)
-
-    const loginStarted = await invoke('/plugins/agy-acp/accounts/login/start', { accountId: 'jp-backup' })
-    assert.equal(loginStarted.statusCode, 200)
-    assert.match((loginStarted.json.login as { authUrl: string }).authUrl, /^https:\/\/accounts\.google\.com/)
-
-    // Direct zero-form new-account OAuth login (no accountId required)
+    assert.deepEqual(pool.getStatus().accounts, [])
+    // It is possible to start the very first login without specifying an existing account.
     const directNewLogin = await invoke('/plugins/agy-acp/accounts/login/start', { proxyUrl: 'http://127.0.0.1:7892' })
     assert.equal(directNewLogin.statusCode, 200)
     assert.equal((directNewLogin.json.login as { isNewAccount?: boolean }).isNewAccount, true)
     assert.equal((directNewLogin.json.login as { proxyDisplay?: string }).proxyDisplay, 'http://127.0.0.1:7892')
+    assert.deepEqual(pool.getStatus().accounts, [], 'pending login is not yet a scheduler account')
+
+    const added = await invoke('/plugins/agy-acp/accounts/add', { label: 'JP Backup', proxyUrl: 'http://127.0.0.1:7891' })
+    assert.equal(added.statusCode, 200)
+    assert.equal((added.json.account as { id: string }).id, 'jp-backup')
+    assert.deepEqual((added.json.status as StatusSnapshot).accounts.map(a => a.id), ['jp-backup'])
+
+    const loginStarted = await invoke('/plugins/agy-acp/accounts/login/start', { accountId: 'jp-backup' })
+    assert.equal(loginStarted.statusCode, 200)
+    assert.match((loginStarted.json.login as { authUrl: string }).authUrl, /^https:\/\/accounts\.google\.com/)
 
     const updated = await invoke('/plugins/agy-acp/accounts/update', { accountId: 'jp-backup', enabled: false })
     assert.equal(updated.statusCode, 200)
@@ -512,7 +591,9 @@ test('HTTP routes expose env check/install, managed account CRUD, and login flow
 
     const removed = await invoke('/plugins/agy-acp/accounts/remove', { accountId: 'jp-backup', purgeData: true })
     assert.equal(removed.statusCode, 200)
-    assert.equal(((removed.json.status as StatusSnapshot).accounts).length, 1)
+    assert.deepEqual((removed.json.status as StatusSnapshot).accounts, [])
+    assert.equal((removed.json.status as StatusSnapshot).preferredAccountId ?? null, null)
+    assert.deepEqual(new AccountStore({ filePath: store.filePath }).listManaged(), [])
 
     dispose()
     pool.dispose()
@@ -528,7 +609,8 @@ test('POST accounts/select persists the preference and the scheduler honors it o
   const store = new AccountStore(options)
   const main = store.addAccount({ label: 'Main' })
   const backup = store.addAccount({ label: 'Backup' })
-  store.updateAccount({ accountId: DEFAULT_ACCOUNT_ID, enabled: false })
+  const disabled = store.addAccount({ label: 'Disabled' })
+  store.updateAccount({ accountId: disabled.id, enabled: false })
   const accountPool = new MultiAccountPool({ accounts: store.buildEffectiveProfiles() })
   const pool = new AcpSessionPool({
     ...fakeHost,
@@ -577,7 +659,8 @@ test('POST accounts/select persists the preference and the scheduler honors it o
   assert.equal(await acquire(), backup.id, 'selected account wins over quota ranking and existing stickiness')
 
   assert.equal((await select('missing')).statusCode, 404)
-  assert.equal((await select(DEFAULT_ACCOUNT_ID)).statusCode, 409)
+  assert.equal((await select(DEFAULT_ACCOUNT_ID)).statusCode, 404)
+  assert.equal((await select(disabled.id)).statusCode, 409)
   assert.equal(new AccountStore(options).getPreferredAccountId(), backup.id)
   assert.equal(await acquire(new Set([backup.id])), main.id)
   assert.equal(await acquire(), backup.id, 'preference also wins over failover stickiness')
@@ -666,7 +749,7 @@ test('EnvSetupBanner and AccountsPanel SSR render one-click install CTA and in-p
     }),
   )
   assert.match(accountsHtml, /\+ 添加个人号/)
-  assert.match(accountsHtml, /\+ 添加企业号（GCP 项目）/)
+  assert.match(accountsHtml, /\+ 添加企业号（终端）/)
   assert.match(accountsHtml, /个人 Google 账号登录 · 添加新账号/)
   assert.match(accountsHtml, /为此账号指定专属代理/)
   assert.match(accountsHtml, /控制台托管/)
@@ -675,7 +758,7 @@ test('EnvSetupBanner and AccountsPanel SSR render one-click install CTA and in-p
   assert.match(accountsHtml, /提交完成登录/)
 })
 
-test('AccountsPanel SSR identifies the selected account, offers switching, and collapses disabled default', () => {
+test('AccountsPanel SSR identifies the selected account and leaves an explicit host default visible', () => {
   const base = {
     enabled: true,
     source: 'managed',
@@ -691,7 +774,7 @@ test('AccountsPanel SSR identifies the selected account, offers switching, and c
   const accounts: AccountHealthSnapshot[] = [
     { ...base, id: 'alice', label: 'Alice@example.com', email: 'Alice@example.com', isPreferred: true, isEffectiveActive: true },
     { ...base, id: 'backup', label: 'Backup' },
-    { ...base, id: DEFAULT_ACCOUNT_ID, label: '本机默认账号', source: 'default', enabled: false, editable: false },
+    { ...base, id: DEFAULT_ACCOUNT_ID, label: '宿主自定义账号', source: 'host', enabled: false, editable: false, canInteractiveLogin: false },
   ]
   const render = (preferredAccountId: string | null, snapshots: AccountHealthSnapshot[]) =>
     ReactDOMServer.renderToStaticMarkup(React.createElement(AccountsPanel, {
@@ -699,13 +782,14 @@ test('AccountsPanel SSR identifies the selected account, offers switching, and c
     }))
   const html = render('alice', accounts)
 
+  assert.match(html, /多账号用量看板[^]*账号状态 \(3\)/, 'existing accounts keep the original panel ordering')
   assert.match(html, /class="agy-acp-active-bar" role="status"[^]*?当前使用：<strong>Alice@example\.com<\/strong>/)
   assert.match(html, /<h4[^>]*>Alice@example\.com<\/h4><span[^>]*>当前使用<\/span>/)
   assert.match(html, /<button[^>]*aria-label="切换到账号 Backup"[^>]*>使用此账号<\/button>/)
   assert.doesNotMatch(html, /aria-label="切换到账号 Alice@example\.com"/)
   assert.match(html, /<button[^>]*>切为自动轮换<\/button>/)
-  assert.match(html, /<div class="agy-acp-collapsed-default"><span[^>]*>已停用：本机默认账号 \(default\)[^<]*<\/span><button[^>]*>启用<\/button>/)
-  assert.doesNotMatch(html, /<h4[^>]*>本机默认账号/)
+  assert.match(html, /<h4[^>]*>宿主自定义账号<small[^>]*> · default<\/small><\/h4>[^]*?>配置文件<\/span>/)
+  assert.doesNotMatch(html, /agy-acp-collapsed-default|本机凭据|本机默认账号/)
 
   const autoHtml = render(null, accounts.map(a => ({ ...a, isPreferred: false, isEffectiveActive: false })))
   assert.match(autoHtml, /当前模式：<strong>自动轮换（2 个可用账号）<\/strong>/)
@@ -839,98 +923,69 @@ test('Direct OAuth onboarding auto-detects Google email, replaces same-email cre
   }
 })
 
-test('default account auth verification persists across reload, detects ambient env stores, and reacts to auth failures', t => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-default-auth-'))
+test('legacy storage ignores synthetic flags, preserves managed records, and retains a real host default preference', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-legacy-accounts-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const options = { filePath: path.join(dir, 'accounts.json'), accountsRootDir: path.join(dir, 'accounts') }
-  const store = new AccountStore(options)
-  store.addAccount({ label: 'Managed One', id: 'managed-one' })
-  assert.equal(store.isDefaultAuthVerified(), false)
+  const filePath = path.join(dir, 'accounts.json')
+  const managed = { id: 'managed-one', label: 'Managed One', enabled: true, createdAt: 100, updatedAt: 200 }
+  const host = { id: DEFAULT_ACCOUNT_ID, label: 'Configured host', enabled: true, email: 'host@example.test' }
+  const legacy = { version: 1, defaultAccountEnabled: false, defaultAuthVerified: true, preferredAccountId: DEFAULT_ACCOUNT_ID, accounts: [managed] }
+  const original = JSON.stringify(legacy)
+  writeFileSync(filePath, original, { mode: 0o600 })
+  const fresh = () => new AccountStore({ filePath, accountsRootDir: path.join(dir, 'accounts') })
 
-  // Persists default login verification even when managed accounts coexist
-  assert.equal(store.setDefaultAuthVerified(true), true)
-  assert.equal(store.setDefaultAuthVerified(true), false)
-  assert.equal(store.isDefaultAuthVerified(), true)
-  const reloaded = new AccountStore(options)
-  assert.equal(reloaded.isDefaultAuthVerified(), true)
-  assert.equal(reloaded.listManaged().length, 1)
+  const noHost = fresh()
+  assert.deepEqual(JSON.parse(JSON.stringify(noHost.load())), { accounts: [managed] })
+  assert.deepEqual(noHost.buildEffectiveProfiles().map(a => a.id), [managed.id])
+  assert.equal(noHost.getPreferredAccountId(), null)
+  assert.equal(readFileSync(filePath, 'utf8'), original, 'loading legacy data must not mutate the file')
 
-  const defaultProfile = reloaded.buildEffectiveProfiles().find(p => p.id === DEFAULT_ACCOUNT_ID)!
-  const emptyEnv: NodeJS.ProcessEnv = { HOME: path.join(dir, 'empty-home') }
-  assert.equal(
-    inspectAccountAuthStatus(defaultProfile, { defaultConnected: true, env: emptyEnv }),
-    'logged_in',
-  )
-  assert.equal(
-    inspectAccountAuthStatus(defaultProfile, { defaultConnected: true, defaultAuthFailed: true, env: emptyEnv }),
-    'not_logged_in',
-  )
+  const withHost = fresh()
+  assert.deepEqual(JSON.parse(JSON.stringify(withHost.load(new Set([host.id])))), { accounts: [managed] })
+  assert.equal(withHost.getPreferredAccountId(), DEFAULT_ACCOUNT_ID)
+  const explicit = withHost.buildEffectiveProfiles([host]).find(a => a.id === host.id)!
+  assert.deepEqual(explicit, { ...host, source: 'host' }, 'legacy disabled and verification flags do not affect a host profile')
+  assert.equal(inspectAccountAuthStatus(explicit), 'unknown')
+  assert.equal(readFileSync(filePath, 'utf8'), original)
 
-  // Ambient GEMINI_HOME & ANTIGRAVITY_APP_DATA_DIR token files are recognized safely
-  const customGemini = path.join(dir, 'custom-gemini')
-  const customCliDir = path.join(customGemini, 'antigravity-cli')
-  mkdirSync(customCliDir, { recursive: true, mode: 0o700 })
-  writeFileSync(
-    path.join(customCliDir, 'antigravity-oauth-token'),
-    JSON.stringify({ access_token: 'fixture-ambient-token' }),
-    { mode: 0o600 },
-  )
-  assert.equal(
-    inspectAccountAuthStatus(defaultProfile, { env: { ...emptyEnv, GEMINI_HOME: customGemini } }),
-    'logged_in',
-  )
-  assert.equal(
-    inspectAccountAuthStatus(defaultProfile, { env: { ...emptyEnv, ANTIGRAVITY_APP_DATA_DIR: customCliDir } }),
-    'logged_in',
-  )
+  noHost.setPreferredAccount(managed.id)
+  assert.deepEqual(JSON.parse(readFileSync(filePath, 'utf8')), { version: 1, accounts: [managed], preferredAccountId: managed.id })
+  assert.equal(fresh().getPreferredAccountId(), managed.id)
+})
 
-  // MultiAccountPool auth observation hooks work without clearing cooldowns on markAuthVerified
+test('explicit account auth observation distinguishes failed authentication from cooldown', t => {
   assert.equal(isAuthFailureError(new Error('HTTP 401 Unauthorized: please log in')), true)
   assert.equal(isAuthFailureError(new Error('Unauthenticated: invalid_grant')), true)
   assert.equal(isAuthFailureError(new Error('HTTP 429 rate limit')), false)
 
+  const id = 'configured-host'
   const observed: Array<{ id: string; state: 'verified' | 'failed' }> = []
-  let authFailed = false
+  let state: AccountHealthSnapshot['authStatus'] = 'logged_in'
   const accountPool = new MultiAccountPool({
-    accounts: reloaded.buildEffectiveProfiles(),
-    inspectAuthStatus: profile =>
-      inspectAccountAuthStatus(profile, {
-        defaultConnected: profile.id === DEFAULT_ACCOUNT_ID && reloaded.isDefaultAuthVerified(),
-        defaultAuthFailed: profile.id === DEFAULT_ACCOUNT_ID && authFailed,
-        env: emptyEnv,
-      }),
-    onAuthObserved: (accountId, state) => {
-      observed.push({ id: accountId, state })
-      if (accountId === DEFAULT_ACCOUNT_ID) {
-        authFailed = state === 'failed'
-        reloaded.setDefaultAuthVerified(state === 'verified')
-      }
+    accounts: [{ id, source: 'host' }],
+    inspectAuthStatus: () => state!,
+    onAuthObserved: (accountId, result) => {
+      observed.push({ id: accountId, state: result })
+      state = result === 'verified' ? 'logged_in' : 'not_logged_in'
     },
   })
   t.after(() => accountPool.dispose())
+  const snapshot = () => accountPool.getHealthSnapshots()[0]!
+  assert.equal(snapshot().authStatus, 'logged_in')
 
-  assert.equal(accountPool.getHealthSnapshots().find(a => a.id === DEFAULT_ACCOUNT_ID)?.authStatus, 'logged_in')
+  accountPool.reportFailure(id, 'claude-sonnet', new Error('HTTP 429 rate limit'))
+  assert.equal(snapshot().authStatus, 'logged_in')
+  const cooldown = snapshot().families.claude?.cooldownUntil
+  assert.ok(cooldown)
+  assert.deepEqual(observed, [])
+  accountPool.markAuthVerified(id)
+  assert.equal(snapshot().families.claude?.cooldownUntil, cooldown)
 
-  // Rate-limit failure sets cooldown but does NOT revoke auth status
-  accountPool.reportFailure(DEFAULT_ACCOUNT_ID, 'claude-sonnet', new Error('HTTP 429 rate limit'))
-  assert.equal(accountPool.getHealthSnapshots().find(a => a.id === DEFAULT_ACCOUNT_ID)?.authStatus, 'logged_in')
-  assert.ok(accountPool.getHealthSnapshots().find(a => a.id === DEFAULT_ACCOUNT_ID)?.families.claude?.cooldownUntil)
-
-  // markAuthVerified does NOT clear existing cooldowns
-  accountPool.markAuthVerified(DEFAULT_ACCOUNT_ID)
-  assert.ok(accountPool.getHealthSnapshots().find(a => a.id === DEFAULT_ACCOUNT_ID)?.families.claude?.cooldownUntil)
-
-  // Real auth error flips default to not_logged_in and clears persisted verification
-  accountPool.reportFailure(DEFAULT_ACCOUNT_ID, 'claude-sonnet', new Error('Unauthenticated: login required'))
-  assert.equal(accountPool.getHealthSnapshots().find(a => a.id === DEFAULT_ACCOUNT_ID)?.authStatus, 'not_logged_in')
-  assert.equal(reloaded.isDefaultAuthVerified(), false)
-
-  // Subsequent success restores logged_in
-  accountPool.reportSuccess(DEFAULT_ACCOUNT_ID, 'claude-sonnet')
-  assert.equal(accountPool.getHealthSnapshots().find(a => a.id === DEFAULT_ACCOUNT_ID)?.authStatus, 'logged_in')
-  assert.equal(reloaded.isDefaultAuthVerified(), true)
-  assert.ok(observed.some(e => e.id === DEFAULT_ACCOUNT_ID && e.state === 'failed'))
-  assert.ok(observed.some(e => e.id === DEFAULT_ACCOUNT_ID && e.state === 'verified'))
+  accountPool.reportFailure(id, 'claude-sonnet', new Error('Unauthenticated: login required'))
+  assert.equal(snapshot().authStatus, 'not_logged_in')
+  accountPool.reportSuccess(id, 'claude-sonnet')
+  assert.equal(snapshot().authStatus, 'logged_in')
+  assert.deepEqual(observed, [{ id, state: 'verified' }, { id, state: 'failed' }, { id, state: 'verified' }])
 })
 
 test('AccountLoginManager finalizes automatic browser-callback exit-0 without stdin code', async t => {
@@ -981,39 +1036,12 @@ test('AccountLoginManager finalizes automatic browser-callback exit-0 without st
   assert.equal(manager.getActiveSnapshot(), null)
 })
 
-test('AccountsPanel SSR renders default account auth states accurately without misleading login prompts', () => {
-  const mkDefault = (authStatus: AccountHealthSnapshot['authStatus']): AccountHealthSnapshot => ({
-    id: DEFAULT_ACCOUNT_ID,
-    label: '本机默认账号',
-    enabled: true,
-    isEffectiveActive: true,
-    source: 'default',
-    authStatus,
-    editable: false,
-    canInteractiveLogin: true,
-    hasSandboxHome: false,
-    activeLeases: 0,
-    families: {},
-    lastError: null,
-    lastUsedAt: null,
-  })
-  const renderOne = (authStatus: AccountHealthSnapshot['authStatus']) =>
-    ReactDOMServer.renderToStaticMarkup(
-      React.createElement(AccountsPanel, { accounts: [mkDefault(authStatus)], applyStatus: () => {} }),
-    )
-
-  const loggedInHtml = renderOne('logged_in')
-  assert.match(loggedInHtml, />已登录<\/span>/)
-  assert.match(loggedInHtml, />重新登录<\/button>/)
-  assert.doesNotMatch(loggedInHtml, />登录账号<\/button>/)
-
-  const unknownHtml = renderOne('unknown')
-  assert.match(unknownHtml, />本机凭据<\/span>/)
-  assert.match(unknownHtml, />重新登录<\/button>/)
-  assert.doesNotMatch(unknownHtml, />待登录<\/span>/)
-  assert.doesNotMatch(unknownHtml, />登录账号<\/button>/)
-
-  const notLoggedInHtml = renderOne('not_logged_in')
-  assert.match(notLoggedInHtml, />待登录<\/span>/)
-  assert.match(notLoggedInHtml, />登录账号<\/button>/)
+test('AccountsPanel SSR offers both first-account paths and does not render a synthetic card', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(AccountsPanel, { accounts: [], preferredAccountId: null, applyStatus: () => {} }),
+  )
+  assert.match(html, /尚未添加账号[^]*多账号用量看板/)
+  assert.match(html, /<button[^>]*>[^<]*添加个人号<\/button>/)
+  assert.match(html, /<button[^>]*>[^<]*添加企业号（终端）<\/button>/)
+  assert.doesNotMatch(html, /agy-acp-account-card|agy-acp-collapsed-default|本机默认账号|本机凭据|使用此账号|切为自动轮换|>刷新配额<|检测全部出口/)
 })

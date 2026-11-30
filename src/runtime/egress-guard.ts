@@ -192,7 +192,7 @@ export const DEFAULT_EGRESS_PROBES: readonly EgressProbeEndpoint[] = [
 ]
 
 export function formatEgressBlockedMessage(accountLabel: string, snapshot: AccountEgressSnapshot): string {
-  const label = accountLabel || 'default'
+  const label = accountLabel || '未命名账号'
   if (snapshot.status === 'unsupported') {
     const region =
       snapshot.country ??

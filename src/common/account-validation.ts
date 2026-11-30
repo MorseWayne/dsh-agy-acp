@@ -1,5 +1,6 @@
 import type { GcpLocationOption } from './types.ts'
 
+/** Reserved for managed IDs: a new account must not inherit legacy routes or usage under this name. */
 export const DEFAULT_ACCOUNT_ID = 'default'
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 export const MAX_ACCOUNT_LABEL_LEN = 64
@@ -152,7 +153,7 @@ export function validateManagedAccountUpdateInput(
     return { ok: false, error: '请指定要更新的账号 ID' }
   }
   const accountId = body.accountId.trim().toLowerCase()
-  if (accountId !== DEFAULT_ACCOUNT_ID && !ACCOUNT_ID_RE.test(accountId)) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
     return { ok: false, error: '无效的账号 ID' }
   }
 

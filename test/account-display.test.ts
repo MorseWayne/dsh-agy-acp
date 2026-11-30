@@ -24,7 +24,7 @@ import { createStatusStore, type EventSourceLike } from '../src/client/status-st
 import { styles, theme } from '../src/client/theme.ts'
 
 const account: AccountHealthSnapshot = {
-  id: 'default', label: '本机默认账号', enabled: true, hasSandboxHome: false,
+  id: 'default', label: 'Configured host', source: 'host', enabled: true, hasSandboxHome: false,
   activeLeases: 0, families: {}, lastError: null, lastUsedAt: null,
 }
 const now = 10_000
@@ -59,8 +59,20 @@ test('a delayed initial GET never replaces an accepted SSE snapshot or clears a 
 test('use the session lease ID, not the first, enabled or default account', () => {
   const accounts = [account, { id: 'work', label: '研发账号' }]
   assert.equal(sessionAccountLabel('work', accounts), '研发账号 (work)')
-  assert.equal(sessionAccountLabel('default', accounts), '本机默认账号 (default)')
+  assert.equal(sessionAccountLabel('default', accounts), 'Configured host (default)')
   assert.equal(sessionAccountLabel('removed', accounts), 'removed')
+})
+
+test('a host profile named default keeps its configured label and receives no synthetic machine treatment', () => {
+  for (const email of ['first@example.test', 'second@example.test', undefined]) {
+    const snapshot = { ...account, email, authStatus: 'unknown' as const, canInteractiveLogin: false }
+    const html = renderToStaticMarkup(React.createElement(AccountCard, { account: snapshot, applyStatus() {}, canSwitch: true, onSelect() {} }))
+    assert.equal(html.match(/<h4[^>]*>Configured host<small[^>]*>([^<]*)<\/small><\/h4>/)?.[1], ` · ${email ?? 'default'}`)
+    assert.match(html, />配置文件<\/span>/)
+    assert.match(html, /aria-label="切换到账号 Configured host"/)
+    assert.doesNotMatch(html, /本机默认|账号未确认|本机凭据|登录账号|重新登录/)
+    assert.equal(sessionAccountLabel('default', [snapshot]), 'Configured host (default)')
+  }
 })
 
 test('measured zero, small positive quotas, unknown and expired buckets have distinct labels', () => {
@@ -559,9 +571,11 @@ test('panel navigation surfaces only enabled-account alerts; empty states point 
   assert.doesNotMatch(emptySessions, /重置全部会话|个快照告警/)
   assert.match(emptySessions, /选择 Antigravity \(ACP\) 模型并发送消息/)
   const emptyConfig = panelMarkup(snap, 'live', 'config')
-  assert.match(emptyConfig, /模型目录为空。可点击「刷新模型目录」探测/)
+  assert.match(emptyConfig, /添加或启用账号后，即可刷新模型目录。/)
+  assert.doesNotMatch(emptyConfig, /<button[^>]*>刷新模型目录<\/button>/)
   const emptyAccounts = panelMarkup(snap, 'live', 'accounts')
-  assert.match(emptyAccounts, /尚未收到账号状态。请检查账号配置/)
+  assert.match(emptyAccounts, /尚未添加账号/)
+  assert.doesNotMatch(emptyAccounts, /<option value="default"/)
   assert.doesNotMatch(emptyAccounts, /检测全部出口/)
 })
 

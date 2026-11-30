@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { spawnOwnedProcess } from './process-tree.ts'
-import { logDiagnostic, PROMPT_ACTIVITY_UPDATES, type PromptDiagnostics } from './prompt-diagnostics.ts'
+import { logDiagnostic, normalizeStopReason, PROMPT_ACTIVITY_UPDATES, type PromptDiagnostics } from './prompt-diagnostics.ts'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type {
@@ -460,7 +460,7 @@ export class AcpClient {
     return this.request<SessionPromptResult>('session/prompt', params, timeoutMs, {
       sessionId: params.sessionId,
       inactivity: true, diagnostics,
-    })
+    }).then(res => ({ stopReason: normalizeStopReason(res?.stopReason), ...(res?.usage ? { usage: res.usage } : {}) }))
   }
 
   sessionCancel(sessionId: string): void {

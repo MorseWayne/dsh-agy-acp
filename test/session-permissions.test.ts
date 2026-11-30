@@ -13,7 +13,7 @@ import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { PROVIDER_ID } from '../src/common/types.ts'
 import { AcpAdapter } from '../src/provider/adapter.ts'
 import { AcpRunStore } from '../src/provider/run-store.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost } from './fixtures/session-policy.ts'
 
 const ask = async () => 'allowed-once'
 const req = (kind: string, paths?: string[]): RequestPermissionParams => ({ sessionId: 's',
@@ -131,7 +131,7 @@ test('host delegates to owning agent, refuses missing ownership and fails closed
 })
 
 test('two sessions with colliding native IDs remain isolated and tightening invalidates only its owner', async () => {
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => resolveConfig({}),
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => resolveConfig({}),
     resolveBin: () => fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url)),
     readPolicy: key => key === 'readonly' ? { ...ro, sessionId: key } : fakeHost.readPolicy(key),
   })
@@ -163,6 +163,7 @@ test('auxiliary prompt fails closed when read-only sandbox confinement is partia
   const perms = hostPermissions(host)
   const pool = new AcpSessionPool({
     ...perms,
+    accountProvider: createFixtureAccountProvider(),
     egressGuard: fakeHost.egressGuard,
     getConfig: () => resolveConfig({}),
     resolveBin: () => fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url)),
@@ -294,7 +295,7 @@ test('switching workspace-write to auto completes the active prompt before repla
   const launches: string[] = []
   const cfg = resolveConfig({})
   const pool = new AcpSessionPool({
-    ...fakeHost, getConfig: () => cfg, readPolicy: () => current,
+    ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => cfg, readPolicy: () => current,
     resolveBin: () => fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url)),
     prepareArgv: async (argv, p) => { launches.push(p.mode); return argv },
     onPermission: async (request, _key, turnSignal, original) => {
@@ -330,7 +331,7 @@ test('switching workspace-write to auto completes the active prompt before repla
 test('an in-flight permission tightening is reported as an intentional stop', async t => {
   let current = ws
   const cfg = resolveConfig({})
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => cfg, readPolicy: () => current,
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => cfg, readPolicy: () => current,
     resolveBin: () => fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url)) })
   t.after(() => pool.dispose())
   const { client } = await pool.getOrCreateSession('s', ws.workspaceRoot)

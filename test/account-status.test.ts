@@ -57,13 +57,18 @@ test('ambiguous account environments and disabled accounts cannot invoke the quo
   }
 })
 
-test('default machine profile is visible before connection, and quota does not open an ACP session', async t => {
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => resolveConfig(), resolveBin: () => 'fake',
+test('explicit host default appears before connection; reading its quota does not open an ACP session', async t => {
+  const profile = { id: 'default', label: 'Configured host', email: 'host@example.invalid', source: 'host' as const }
+  const accountProvider = new MultiAccountPool({ accounts: [profile] })
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider, getConfig: () => resolveConfig(), resolveBin: () => 'fake',
     prepareArgv: async () => [process.execPath, '-e', printUsage] })
   t.after(() => pool.dispose())
-  assert.equal(pool.getStatus().accounts[0]?.label, '本机默认账号')
-  assert.equal(pool.getStatus().accounts[0]?.quota, undefined)
-  await pool.refreshAccountQuota('default')
+  const host = pool.getStatus().accounts[0]!
+  assert.equal(host.source, 'host')
+  assert.equal(host.label, profile.label)
+  assert.equal(host.email, profile.email)
+  assert.equal(host.quota, undefined)
+  await pool.refreshAccountQuota(profile.id)
   assert.equal(pool.getStatus().connected, false)
   assert.equal(pool.getStatus().activeSessions, 0)
   assert.ok(pool.getStatus().accounts[0]?.quota?.groups.length)
@@ -118,10 +123,10 @@ test('quotaAwareScheduling stays observational when off, routes to high-headroom
   assert.equal(pool.getStatus().accounts[0]?.quota?.groups[0]?.fiveHour?.remainingFraction, 0.05)
 })
 
-test('machine default can refresh quota alongside strictly isolated managed accounts and respects maxAgeMs cache', async t => {
+test('an explicit ambient host can refresh quota alongside isolated managed accounts and respects maxAgeMs cache', async t => {
   const isolatedCfg = resolveConfig({
     accounts: [
-      { id: 'default', label: '本机默认账号', source: 'default' },
+      { id: 'default', label: 'Configured host', source: 'host' },
       { id: 'managed-a', homeDir: path.resolve('fake-managed-a'), env: { ...testEnv, TEST_LABEL: 'managed-a' }, source: 'managed' },
     ],
   })
@@ -164,10 +169,10 @@ test('machine default can refresh quota alongside strictly isolated managed acco
   assert.equal(usageLaunches, 3)
   assert.equal(pool.getStatus().accounts.find(a => a.id === 'managed-a')?.quota?.groups[0]?.name, 'managed-a')
 
-  // If ANY other profile lacks isolation (e.g. missing SSH_CONNECTION), default is still blocked fail-closed
+  // Ambiguous ambient credential stores still block quota reads.
   const mixedPool = new MultiAccountPool({
     accounts: [
-      { id: 'default', label: '本机默认账号', source: 'default' },
+      { id: 'default', label: 'Configured host', source: 'host' },
       { id: 'unisolated-host', homeDir: path.resolve('fake-unisolated') },
     ],
   })

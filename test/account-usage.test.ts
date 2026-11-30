@@ -17,7 +17,7 @@ import { MultiAccountPool } from '../src/runtime/account-pool.ts'
 import { AcpSessionPool } from '../src/runtime/session-pool.ts'
 import { resolveUsageStorePath, UsageStore } from '../src/runtime/usage-store.ts'
 import { registerAcpRoutes, type ExactRouteSpec } from '../src/transport/sse.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 
 function tempDir(t: TestContext): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-account-usage-'))
@@ -74,6 +74,44 @@ test('local calendar windows cross month/year boundaries; pruning never removes 
   assert.deepEqual(later.last7Days.accounts, [])
   store.flush()
   assert.deepEqual(keys(), [])
+})
+
+test('v1 synthetic-default history stays separate from a real default and a host ID resembling an internal key', t => {
+  const filePath = path.join(tempDir(t), 'usage.json')
+  const now = Date.now()
+  const historical = { ...emptyUsageCounter(), inputTokens: 7, totalTokens: 7, requests: 1 }
+  const bucket = { accounts: { default: { totals: historical, families: { 'gemini-pro': historical }, lastUsedAt: now } } }
+  writeFileSync(filePath, JSON.stringify({ version: 1, allTime: bucket, daily: { [localDateKey(now)]: bucket },
+    labels: { default: 'Old synthetic label' }, updatedAt: now,
+  }))
+  const cfg = resolveConfig({ accounts: [
+    { id: 'default', label: 'Current host default' }, { id: ':explicit:default', label: 'Other explicit host' },
+  ] })
+  const store = new UsageStore({ filePath })
+  store.load()
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: new MultiAccountPool({ accounts: cfg.accounts }),
+    getConfig: () => cfg, resolveBin: () => null, usageStore: store,
+  })
+  t.after(() => pool.dispose())
+  pool.recordTurnUsage({ outputTokens: 11 }, { accountId: 'default', model: 'claude-sonnet', countRequest: true })
+  pool.recordTurnUsage({ outputTokens: 5 }, { accountId: ':explicit:default', model: 'gemini-pro', countRequest: true })
+
+  const snapshot = pool.getStatus().accountUsage!
+  const expected = [
+    ['default', undefined, 'Current host default', 11, 1, ['claude']],
+    ['default', true, 'Old synthetic label', 7, 1, ['gemini-pro']],
+    [':explicit:default', undefined, 'Other explicit host', 5, 1, ['gemini-pro']],
+  ]
+  for (const window of [snapshot.today, snapshot.last7Days, snapshot.allTime]) {
+    assert.deepEqual(window.accounts.map(a => [a.accountId, a.historical, a.accountLabel, a.totals.totalTokens, a.totals.requests,
+      Object.keys(a.families)]), expected)
+    assert.deepEqual(window.totals, { ...emptyUsageCounter(), inputTokens: 7, outputTokens: 16, totalTokens: 23, requests: 3 })
+  }
+  pool.dispose()
+  const reopened = new UsageStore({ filePath })
+  t.after(() => reopened.dispose())
+  reopened.load()
+  assert.deepEqual(reopened.getSnapshot(), snapshot)
 })
 
 test('window sorting uses tokens, requests, failures, then ID; ignored turns create no rows', () => {
@@ -159,13 +197,13 @@ test('environment override is used only by persistent stores; default pools and 
   const previous = process.env.DSH_AGY_ACP_USAGE_PATH
   process.env.DSH_AGY_ACP_USAGE_PATH = filePath
   t.after(() => { if (previous === undefined) delete process.env.DSH_AGY_ACP_USAGE_PATH; else process.env.DSH_AGY_ACP_USAGE_PATH = previous })
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => resolveConfig(), resolveBin: () => null })
+  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => resolveConfig(), resolveBin: () => null, accountProvider: createFixtureAccountProvider() })
   pool.recordTurnUsage({ inputTokens: 3 }) // Original one-argument API remains a process-only statistic.
   assert.equal(pool.getStatus().usageTotals.inputTokens, 3)
   assert.deepEqual(pool.getStatus().accountUsage?.allTime.accounts, [])
-  pool.recordTurnUsage(undefined, { accountId: 'default', countRequest: true })
-  pool.reportAccountFailure('default', 'model', new DOMException('cancelled', 'AbortError'))
-  pool.reportAccountFailure('default', 'model', new Error('generic'), { code: 'QUOTA_EXHAUSTED' })
+  pool.recordTurnUsage(undefined, { accountId: FIXTURE_ACCOUNT_ID, countRequest: true })
+  pool.reportAccountFailure(FIXTURE_ACCOUNT_ID, 'model', new DOMException('cancelled', 'AbortError'))
+  pool.reportAccountFailure(FIXTURE_ACCOUNT_ID, 'model', new Error('generic'), { code: 'QUOTA_EXHAUSTED' })
   assert.deepEqual(pool.getStatus().accountUsage?.allTime.totals, { ...emptyUsageCounter(), requests: 1, rateLimited: 1 })
   pool.resetUsageStats()
   pool.dispose()

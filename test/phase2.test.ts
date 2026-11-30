@@ -1,4 +1,4 @@
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -87,7 +87,7 @@ test('ReverseMcpBridge + stdio bridge.mjs enforces auth, filters recursive tools
 })
 
 test('HTTP configuration cannot override a DSH session permission or approve ACP requests', async () => {
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => resolveConfig({}), resolveBin: () => null })
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => resolveConfig({}), resolveBin: () => null })
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
   const webServer: WebServerLike = {
     route(method, routePath, handler) {
@@ -122,8 +122,8 @@ test('HTTP configuration cannot override a DSH session permission or approve ACP
       })
       assert.equal(res.status, expected)
     }
-    // Manual quota reads have no implicit 'default' account and require a JSON POST.
-    for (const [accountId, expected] of [[undefined, 400], ['missing', 404], ['default', 503]] as const) {
+    // Manual quota reads require a configured account and a JSON POST.
+    for (const [accountId, expected] of [[undefined, 400], ['missing', 404], ['default', 404], [FIXTURE_ACCOUNT_ID, 503]] as const) {
       const reply = await fetch(`${baseUrl}/plugins/agy-acp/accounts/quota/refresh`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accountId }),
       })
@@ -153,6 +153,7 @@ test('HTTP config save/reset and models/refresh validate input, isolate disk fai
 
   const pool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     getConfig: () => cfg,
     resolveBin: () => process.execPath,
     prepareArgv: async () => {
@@ -277,6 +278,7 @@ test('HTTP accounts/egress/check enforces JSON Content-Type, validates accountId
 
   const pool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     egressGuard: new EgressGuard({
       probeFn: async () => {
         probeCount++
@@ -346,7 +348,7 @@ test('HTTP accounts/egress/check enforces JSON Content-Type, validates accountId
     const hkCheck = await fetch(`${baseUrl}/plugins/agy-acp/accounts/egress/check`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: 'default' }),
+      body: JSON.stringify({ accountId: FIXTURE_ACCOUNT_ID }),
     })
     assert.equal(hkCheck.status, 200)
     const hkJson = await hkCheck.json() as { ok: boolean; status: { accounts: Array<{ egress?: { status: string; country: string } }> } }

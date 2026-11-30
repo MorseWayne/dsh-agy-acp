@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -42,7 +42,21 @@ test('staged re-login preserves identity, settings and the original account on f
   assert.deepEqual(read(file).unrelated,{theme:'light'}); assert.equal(store.listManaged().length,3)
 })
 
-test('manual command is isolated and credential-free; sync reads native data and never invents entitlement', t => {
+test('native Windows rejects enterprise manual preparation before creating a new account or staging an existing one', t => {
+  const {store,opts} = setup(t)
+  const account = store.addAccount({label:'Work'}), original = readFileSync(opts.filePath)
+  const platform = Object.getOwnPropertyDescriptor(process,'platform')!
+  Object.defineProperty(process,'platform',{...platform,value:'win32'})
+  try {
+    for (const input of [{label:'New'},{accountId:account.id}]) {
+      assert.throws(() => store.prepareManualEnterpriseLogin(input), /原生 Windows 宿主不支持/)
+    }
+  } finally { Object.defineProperty(process,'platform',platform) }
+  assert.deepEqual(readFileSync(opts.filePath),original)
+  assert.deepEqual(readdirSync(opts.accountsRootDir),[account.id])
+})
+
+test('manual command is isolated and credential-free; sync reads native data and never invents entitlement', {skip: process.platform === 'win32'}, t => {
   const {store} = setup(t)
   const {accountId,manualCommand} = store.prepareManualEnterpriseLogin({label:'Manual',proxyUrl:'http://user:password@example.test:8080'})
   assert.match(manualCommand,/^env -i /); assert.match(manualCommand,/HOME='/); assert.match(manualCommand,/XDG_CONFIG_HOME=/); assert.doesNotMatch(manualCommand,/password|user:/)
@@ -54,7 +68,30 @@ test('manual command is isolated and credential-free; sync reads native data and
   token(home,true); assert.equal(readAccountAuthFromHome(home).authStatus,'not_logged_in','settings alone are not proof of enterprise entitlement')
 })
 
-test('isolated manual login forwards only terminal proxies unless the account has its own', t => {
+test('default manual preparation reuses only its own unfinished account and staging HOME', {skip: process.platform === 'win32'}, t => {
+  const {store,opts} = setup(t)
+  const explicit = store.addAccount({label:'Google 企业账号'})
+  store.prepareManualEnterpriseLogin({accountId:explicit.id})
+  const variants = [{label:'Team'}, {proxyUrl:'http://proxy.test'}, {gcpProjectId:'project-one'}, {gcpLocation:'eu'}]
+  for (const hints of variants) store.prepareManualEnterpriseLogin(hints)
+  const original = store.prepareManualEnterpriseLogin({}), manifest = readFileSync(opts.filePath)
+  assert.notEqual(original.accountId,explicit.id)
+  assert.equal(store.listManaged().length,variants.length+2)
+  assert.deepEqual(store.prepareManualEnterpriseLogin({}), original)
+  assert.deepEqual(new AccountStore(opts).prepareManualEnterpriseLogin({}), original)
+  assert.deepEqual(readFileSync(opts.filePath),manifest)
+  assert.notEqual(store.prepareManualEnterpriseLogin({proxyUrl:'http://other.test'}).accountId,original.accountId)
+  assert.equal(store.prepareManualEnterpriseLogin({accountId:explicit.id}).accountId,explicit.id)
+  // Losing the staging slot or finishing the login must stop reuse, even for the default label.
+  store.cleanupPendingAccountHome('manual-'+original.accountId)
+  const next = store.prepareManualEnterpriseLogin({}); assert.notEqual(next.accountId,original.accountId)
+  token(store.resolvePendingAccountHome('manual-'+next.accountId),true,'project-two')
+  store.syncManagedAccountAuthFromDisk(next.accountId)
+  store.prepareManualEnterpriseLogin({accountId:next.accountId})
+  assert.notEqual(store.prepareManualEnterpriseLogin({}).accountId,next.accountId)
+})
+
+test('isolated manual login forwards only terminal proxies unless the account has its own', {skip: process.platform === 'win32'}, t => {
   const {store} = setup(t)
   const keys = ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy']
   const inherited = Object.fromEntries(keys.map(k => [k, `fixture ${k} *`]))
@@ -63,7 +100,6 @@ test('isolated manual login forwards only terminal proxies unless the account ha
     const {accountId,manualCommand:cmd} = store.prepareManualEnterpriseLogin({label:'Proxy',proxyUrl,bin:'env'})
     assert.match(cmd,/^env -i /); assert.doesNotMatch(cmd,/GOOGLE_|GEMINI_API_KEY|CLOUDSDK_|AGY_MANUAL_PROXY/)
     for (const k of keys) assert.equal(cmd.includes('${'+k+':+'+k+'="$'+k+'"}'),!proxyUrl)
-    if (process.platform === 'win32') continue
     // Exercise the generated POSIX command with env as the harmless stand-in for agy.
     const run = (env: NodeJS.ProcessEnv) => execFileSync('sh',['-c',cmd],{encoding:'utf8',env:{PATH:process.env.PATH,GOOGLE_APPLICATION_CREDENTIALS:'fake-secret',...env}}).trim().split('\n')
     const actual = run(inherited)
@@ -81,13 +117,13 @@ test('isolated manual login forwards only terminal proxies unless the account ha
 for (const preferred of ['other',null] as const) test(`manual takeover and staged re-login preserve routing (${preferred}), history and nested settings`, t => {
   const {store,opts} = setup(t)
   const a = store.addAccount({label:'Other'}), b = store.addAccount({label:'Work'}), dst = store.resolveManagedAccountHome(b.id)
-  store.setPreferredAccount(preferred,new Set([a.id,b.id])); const enabled = store.isDefaultAccountEnabled()
+  store.setPreferredAccount(preferred,new Set([a.id,b.id])); const host = { id: 'default', label: 'Host fixture' } as const
   const history = cli(dst,'brain','session'); mkdirSync(history,{recursive:true}); writeFileSync(join(history,'steps'),'native history')
   const settings = cli(dst,'settings.json'), nested = {editor:{theme:'old',languages:['zh']}}
   writeFileSync(settings,JSON.stringify({auth:{custom:nested},gcp:{custom:nested},ui:nested}))
   const legacy = join(dst,'.gemini','antigravity-acp','antigravity-oauth-token')
   mkdirSync(join(dst,'.gemini','antigravity-acp'),{recursive:true}); writeFileSync(legacy,'old credential')
-  for (const manual of [false,true]) {
+  for (const manual of process.platform === 'win32' ? [false] : [false,true]) {
     if (manual) store.prepareManualEnterpriseLogin({accountId:b.id})
     const staging = manual ? store.resolvePendingAccountHome('manual-'+b.id) : store.preparePendingAccountHome('refresh')
     token(staging,true,'new-project','entitled'); writeFileSync(cli(staging,'settings.json'),JSON.stringify({auth:{custom:'erase'},gcp:{custom:'erase'},ui:'erase'}))
@@ -102,7 +138,8 @@ for (const preferred of ['other',null] as const) test(`manual takeover and stage
     assert.equal(apply().id,b.id); const saved = read(settings)
     assert.deepEqual(saved.gcp,{custom:nested,project:'new-project',location:'us'}); assert.deepEqual(saved.auth,{custom:nested,type:'oauth-business'}); assert.deepEqual(saved.ui,nested)
     assert.equal(readFileSync(join(history,'steps'),'utf8'),'native history'); assert.ok(!existsSync(legacy))
-    assert.equal(store.getPreferredAccountId(),preferred); assert.equal(store.isDefaultAccountEnabled(),enabled)
+    assert.equal(store.getPreferredAccountId(),preferred)
+    assert.deepEqual(store.buildEffectiveProfiles([host]).find(a => a.id === host.id), { ...host, source: 'host' })
   }
 })
 

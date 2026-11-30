@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -59,10 +60,21 @@ export interface AccountStoreOptions {
   log?: (msg: string) => void
 }
 
+interface PendingAccountOptions {
+  targetAccountId?: string
+  authMethod?: AccountAuthMethod
+  gcpProjectId?: string
+  gcpLocation?: string
+  label?: string
+  pendingId: string
+  email?: string
+  name?: string
+  proxyUrl?: string
+  reservedHostIds?: ReadonlySet<string>
+}
+
 interface PersistedAccountsPayload {
   version: 1
-  defaultAccountEnabled: boolean
-  defaultAuthVerifiedAt?: number | null
   preferredAccountId?: string | null
   accounts: ManagedAccountRecord[]
 }
@@ -124,6 +136,10 @@ function firstValidCredential(home:string, expected?:AccountAuthMethod) {
   return undefined
 }
 
+function credentialFingerprint(credential: ReturnType<typeof firstValidCredential>): string | undefined {
+  return credential && createHash('sha256').update(JSON.stringify(credential)).digest('hex')
+}
+
 function* localOAuthFiles(accountHome: string) {
   if (!accountHome || !path.isAbsolute(accountHome)) return
   for (const store of ['antigravity-cli', 'antigravity-acp']) {
@@ -172,43 +188,9 @@ function hasTokenMaterial(parsed: { token: Record<string, unknown> } | null): bo
   return [parsed.token.access_token, parsed.token.refresh_token].some(v => typeof v === 'string' && v.trim())
 }
 
-function hasAmbientLocalOAuthTokenFile(env: NodeJS.ProcessEnv = process.env): boolean {
-  const homes = new Set<string>()
-  const addAbs = (set: Set<string>, raw: string | undefined): void => {
-    const trimmed = raw?.trim()
-    if (trimmed && path.isAbsolute(trimmed)) set.add(path.resolve(trimmed))
-  }
-  addAbs(homes, os.homedir())
-  addAbs(homes, env.HOME)
-  for (const home of homes) {
-    if (hasLocalOAuthTokenFile(home)) return true
-  }
-  const geminiDirs = new Set<string>()
-  addAbs(geminiDirs, env.GEMINI_HOME)
-  addAbs(geminiDirs, env.ANTIGRAVITY_GEMINI_DIR)
-  for (const dir of geminiDirs) {
-    for (const store of ['antigravity-acp', 'antigravity-cli']) {
-      if (hasTokenMaterial(readLocalOAuthFileAt(dir, [store, 'antigravity-oauth-token']))) return true
-    }
-  }
-  const appDataDir = env.ANTIGRAVITY_APP_DATA_DIR?.trim()
-  if (appDataDir && path.isAbsolute(appDataDir)) {
-    if (hasTokenMaterial(readLocalOAuthFileAt(path.resolve(appDataDir), ['antigravity-oauth-token']))) return true
-  }
-  return false
-}
-
-export function inspectAccountAuthStatus(
-  profile: AccountProfileConfig,
-  opts?: { defaultConnected?: boolean; defaultAuthFailed?: boolean; env?: NodeJS.ProcessEnv },
-): AccountAuthStatus {
-  if (profile.homeDir) {
-    return hasLocalOAuthTokenFile(profile.homeDir, profile.authMethod) ? 'logged_in' : 'not_logged_in'
-  }
-  if (hasAmbientLocalOAuthTokenFile(opts?.env)) return 'logged_in'
-  if (opts?.defaultAuthFailed) return 'not_logged_in'
-  if (opts?.defaultConnected) return 'logged_in'
-  return 'unknown'
+export function inspectAccountAuthStatus(profile: AccountProfileConfig): AccountAuthStatus {
+  if (!profile.homeDir) return 'unknown'
+  return hasLocalOAuthTokenFile(profile.homeDir, profile.authMethod) ? 'logged_in' : 'not_logged_in'
 }
 
 export interface DetectedGoogleIdentity {
@@ -338,8 +320,6 @@ export class AccountStore {
   readonly filePath: string
   readonly accountsRootDir: string
   private accounts: ManagedAccountRecord[] = []
-  private defaultAccountEnabled = true
-  private defaultAuthVerifiedAt: number | null = null
   private preferredAccountId: string | null = null
   private loaded = false
   private readonly log?: (msg: string) => void
@@ -357,10 +337,10 @@ export class AccountStore {
     this.accountsRootDir = resolveManagedAccountsRootDir(opts.accountsRootDir, this.filePath)
   }
 
-  load(): { accounts: ManagedAccountRecord[]; defaultAccountEnabled: boolean } {
+  load(hostAccountIds: ReadonlySet<string> = new Set()): { accounts: ManagedAccountRecord[] } {
     this.loaded = true
     this.preferredAccountId = null
-    this.defaultAuthVerifiedAt = null
+    this.accounts = []
     this.cleanupStalePendingHomes()
     let stat: ReturnType<typeof statSync>
     try {
@@ -370,28 +350,21 @@ export class AccountStore {
       if (code !== 'ENOENT') {
         this.log?.(`account store stat warning: ${sanitizeDiagnosticText(String(err), 160)}`)
       }
-      this.accounts = []
-      this.defaultAccountEnabled = true
-      return { accounts: [], defaultAccountEnabled: true }
+      return { accounts: [] }
     }
 
     if (!stat.isFile() || stat.size > MAX_ACCOUNTS_FILE_BYTES) {
       this.log?.('account store invalid or oversized; falling back to empty list')
-      this.accounts = []
-      this.defaultAccountEnabled = true
-      return { accounts: [], defaultAccountEnabled: true }
+      return { accounts: [] }
     }
 
     try {
       const raw = readFileSync(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        this.accounts = []
-        this.defaultAccountEnabled = true
-        return { accounts: [], defaultAccountEnabled: true }
+        return { accounts: [] }
       }
       const root = parsed as Record<string, unknown>
-      this.defaultAccountEnabled = typeof root.defaultAccountEnabled === 'boolean' ? root.defaultAccountEnabled : true
       const rawList = Array.isArray(root.accounts) ? root.accounts : []
       const seen = new Set<string>()
       const valid: ManagedAccountRecord[] = []
@@ -409,25 +382,22 @@ export class AccountStore {
         const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : createdAt
         seen.add(id)
         const email = cleanEmail(rec.email) ?? cleanEmail(rec.label)
-        valid.push({ ...metadata(rec), ...(rec.authStatus === 'logged_in' || rec.authStatus === 'not_logged_in' ? {authStatus:rec.authStatus} : {}), id, label, enabled, ...(email ? { email } : {}), ...(proxyUrl ? { proxyUrl } : {}), createdAt, updatedAt })
+        valid.push({ ...metadata(rec), ...(rec.pendingManualAdd === true ? {pendingManualAdd:true} : {}), ...(rec.authStatus === 'logged_in' || rec.authStatus === 'not_logged_in' ? {authStatus:rec.authStatus} : {}), id, label, enabled, ...(email ? { email } : {}), ...(proxyUrl ? { proxyUrl } : {}), createdAt, updatedAt })
         if (valid.length >= MAX_MANAGED_ACCOUNTS) break
       }
       this.accounts = valid
-      const verifiedAt = root.defaultAuthVerifiedAt
-      if (typeof verifiedAt === 'number' && Number.isFinite(verifiedAt) && verifiedAt > 0) {
-        this.defaultAuthVerifiedAt = verifiedAt
-      }
       const preferred = root.preferredAccountId
-      // Host-configured IDs are resolved against effective profiles by the scheduler.
-      if (typeof preferred === 'string' && preferred.trim() && !CONTROL_CHAR_RE.test(preferred)) {
+      // Legacy `default` meant the implicit machine account unless the host explicitly supplied it.
+      // Ignore the obsolete preference in memory; drop it on the next actual store mutation.
+      if (typeof preferred === 'string' && preferred.trim() && !CONTROL_CHAR_RE.test(preferred) &&
+        (preferred !== DEFAULT_ACCOUNT_ID || hostAccountIds.has(preferred))) {
         this.preferredAccountId = preferred
       }
-      return { accounts: this.listManaged(), defaultAccountEnabled: this.defaultAccountEnabled }
+      return { accounts: this.listManaged() }
     } catch (err) {
       this.log?.(`account store parse warning: ${sanitizeDiagnosticText(String(err), 160)}`)
       this.accounts = []
-      this.defaultAccountEnabled = true
-      return { accounts: [], defaultAccountEnabled: true }
+      return { accounts: [] }
     }
   }
 
@@ -437,17 +407,13 @@ export class AccountStore {
 
   private persist(
     nextAccounts: ManagedAccountRecord[],
-    nextDefaultEnabled: boolean,
     nextPreferred = this.preferredAccountId,
-    nextDefaultAuthVerifiedAt = this.defaultAuthVerifiedAt,
   ): void {
     const dir = path.dirname(this.filePath)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const tmpPath = path.join(dir, `.accounts.${process.pid}.${randomUUID().slice(0, 8)}.tmp`)
     const payload: PersistedAccountsPayload = {
       version: 1,
-      defaultAccountEnabled: nextDefaultEnabled,
-      ...(nextDefaultAuthVerifiedAt !== null ? { defaultAuthVerifiedAt: nextDefaultAuthVerifiedAt } : {}),
       preferredAccountId: nextPreferred,
       accounts: nextAccounts,
     }
@@ -464,32 +430,12 @@ export class AccountStore {
       throw err
     }
     this.accounts = nextAccounts
-    this.defaultAccountEnabled = nextDefaultEnabled
     this.preferredAccountId = nextPreferred
-    this.defaultAuthVerifiedAt = nextDefaultAuthVerifiedAt
   }
 
   listManaged(): ManagedAccountRecord[] {
     this.ensureLoaded()
     return this.accounts.map((a) => ({ ...a }))
-  }
-
-  isDefaultAuthVerified(): boolean {
-    this.ensureLoaded()
-    return this.defaultAuthVerifiedAt !== null
-  }
-
-  setDefaultAuthVerified(verified: boolean): boolean {
-    this.ensureLoaded()
-    const currently = this.defaultAuthVerifiedAt !== null
-    if (verified === currently) return false
-    this.persist(
-      this.accounts,
-      this.defaultAccountEnabled,
-      this.preferredAccountId,
-      verified ? Date.now() : null,
-    )
-    return true
   }
 
   getPreferredAccountId(): string | null {
@@ -501,20 +447,15 @@ export class AccountStore {
     this.ensureLoaded()
     if (accountId !== null) {
       const managed = this.accounts.find(a => a.id === accountId)
-      if (validIds ? !validIds.has(accountId) : !managed && accountId !== DEFAULT_ACCOUNT_ID) {
+      if (validIds ? !validIds.has(accountId) : !managed) {
         throw new AccountStoreError('未找到该账号', 404)
       }
-      if (managed?.enabled === false || (accountId === DEFAULT_ACCOUNT_ID && !this.defaultAccountEnabled)) {
+      if (managed?.enabled === false) {
         throw new AccountStoreError('账号已停用', 409)
       }
     }
-    if (this.preferredAccountId !== accountId) this.persist(this.accounts, this.defaultAccountEnabled, accountId)
+    if (this.preferredAccountId !== accountId) this.persist(this.accounts, accountId)
     return accountId
-  }
-
-  isDefaultAccountEnabled(): boolean {
-    this.ensureLoaded()
-    return this.defaultAccountEnabled
   }
 
   resolveManagedAccountHome(id: string): string {
@@ -545,6 +486,23 @@ export class AccountStore {
       throw new AccountStoreError('临时登录目录越界，已拒绝操作', 400)
     }
     return target
+  }
+
+  /** Fresh empty cwd: never load project-local CLI rules, or carry a helper's files into a committed HOME. */
+  createLoginWorkspace(): { cwd: string; cleanup: () => void } {
+    const prefix = `${PENDING_DIR_PREFIX}cwd-`
+    const name = withManagedDirectory(this.accountsRootDir, this.accountsRootDir, true, root =>
+      path.basename(mkdtempSync(path.join(root, prefix))))
+    if (!name) throw new AccountStoreError('无法建立隔离登录工作目录', 409)
+    const cwd = path.join(this.accountsRootDir, name)
+    let cleaned = false
+    return { cwd, cleanup: () => {
+      if (cleaned) return
+      cleaned = true
+      // mkdtemp suffixes are case-sensitive, unlike account IDs. Anchor to the trusted parent.
+      try { withManagedDirectory(this.accountsRootDir, this.accountsRootDir, false, root =>
+        rmSync(path.join(root, name), { recursive: true, force: true })) } catch { /* stale pending cleanup can retry */ }
+    } }
   }
 
   preparePendingAccountHome(pendingId: string): string {
@@ -604,18 +562,52 @@ export class AccountStore {
    * Commits a successfully signed-in pending isolated HOME into a first-class managed account.
    * Automatically derives label & unique ID from the detected Google email/name (or sequential fallback).
    */
-  commitPendingAccount(opts: {
-    targetAccountId?: string
-    authMethod?: AccountAuthMethod
-    gcpProjectId?: string
-    gcpLocation?: string
-    label?: string
-    pendingId: string
-    email?: string
-    name?: string
-    proxyUrl?: string
-    reservedHostIds?: ReadonlySet<string>
-  }): ManagedAccountRecord {
+  commitPendingAccount(opts: PendingAccountOptions): ManagedAccountRecord {
+    return this.commitPending(opts)
+  }
+
+  private guardTargetRevision(lookup: () => ManagedAccountRecord | undefined) {
+    const target = lookup()
+    // Store mutations replace just the affected record. Also watch both on-disk token stores
+    // for an external/native refresh that did not change the manifest. Unrelated accounts may proceed.
+    const credentials = () => target && createHash('sha256')
+      .update(JSON.stringify([...localOAuthFiles(this.resolveManagedAccountHome(target.id))])).digest('hex')
+    const before = credentials()
+    return () => {
+      if (lookup() !== target || credentials() !== before) throw new AccountStoreError('目标账号在登录或核验期间已更改，原账号未覆盖，请重试', 409)
+    }
+  }
+
+  /** Stage native auth settings and bind the proof to the credential actually committed.
+   * Nothing in the target HOME or manifest is changed across the await. */
+  async verifyAndCommitPendingEnterprise<T>(opts: PendingAccountOptions, signal: AbortSignal,
+    verify: (pendingHome: string, signal: AbortSignal) => Promise<T>) {
+    signal.throwIfAborted()
+    const home = this.resolvePendingAccountHome(opts.pendingId)
+    assertIndependentAccountHome(home)
+    const local = readAccountAuthFromHome(home, 'oauth-business')
+    if (local.authStatus !== 'logged_in') throw new AccountStoreError('未找到完整的企业登录凭据，账号未保存', 409)
+    this.writeBusinessSettings(home, { ...local, gcpProjectId: local.gcpProjectId ?? opts.gcpProjectId,
+      gcpLocation: local.gcpLocation ?? opts.gcpLocation ?? 'global' })
+    const proof = credentialFingerprint(firstValidCredential(home, 'oauth-business'))
+    if (!proof) throw new AccountStoreError('企业登录凭据已更改，请重试', 409)
+    this.ensureLoaded()
+    const lookup = () => this.pendingTarget(opts.targetAccountId, local.email ?? cleanEmail(opts.email), 'oauth-business', local.gcpProjectId ?? opts.gcpProjectId)
+    if (opts.targetAccountId && !lookup()) throw new AccountStoreError('目标账号不存在', 404)
+    const assertUnchanged = this.guardTargetRevision(lookup)
+    const catalog = await verify(home, signal)
+    signal.throwIfAborted()
+    assertUnchanged()
+    return { account: this.commitPending({ ...opts, authMethod: 'oauth-business' }, proof), catalog }
+  }
+
+  private pendingTarget(id: string | undefined, email: string | undefined, method: AccountAuthMethod, project?: string) {
+    if (id) return this.accounts.find(a => a.id === id)
+    return email ? this.accounts.find(a => (a.email ?? a.label).toLowerCase() === email.toLowerCase() &&
+      (a.authMethod ?? 'oauth-personal') === method && a.gcpProjectId === project) : undefined
+  }
+
+  private commitPending(opts: PendingAccountOptions, proof?: string): ManagedAccountRecord {
     this.ensureLoaded()
     const pendingHome = this.resolvePendingAccountHome(opts.pendingId)
     const proxyChecked = validateProxyUrl(opts.proxyUrl)
@@ -625,6 +617,7 @@ export class AccountStore {
 
     assertIndependentAccountHome(pendingHome)
     const credential = firstValidCredential(pendingHome, opts.authMethod)
+    if (proof && proof !== credentialFingerprint(credential)) throw new AccountStoreError('企业登录凭据在核验期间已更改，账号未保存', 409)
     const local: ReturnType<typeof readAccountAuthFromHome> = credential?.metadata ?? {authMethod:opts.authMethod,authStatus:'not_logged_in'}
     if (local.authMethod === 'oauth-business') {
       local.gcpProjectId ??= opts.gcpProjectId
@@ -633,7 +626,7 @@ export class AccountStore {
     if ((opts.authMethod || opts.targetAccountId) && local.authStatus !== 'logged_in') throw new AccountStoreError('未找到对应登录方式的完整隔离凭据，原账号未更改',409)
     const email = local.email ?? cleanEmail(opts.email)
     const authMethod = local.authMethod ?? opts.authMethod ?? 'oauth-personal'
-    const existing = opts.targetAccountId ? this.accounts.find(a => a.id === opts.targetAccountId) : email ? this.accounts.find(a => (a.email ?? a.label).toLowerCase() === email.toLowerCase() && (a.authMethod ?? 'oauth-personal') === authMethod && a.gcpProjectId === local.gcpProjectId) : undefined
+    const existing = this.pendingTarget(opts.targetAccountId, email, authMethod, local.gcpProjectId)
     if (opts.targetAccountId && !existing) throw new AccountStoreError('目标账号不存在',404)
     if (existing && opts.reservedHostIds?.has(existing.id)) throw new AccountStoreError('账号 ID 与宿主配置冲突', 409)
     if (!existing && this.accounts.length >= MAX_MANAGED_ACCOUNTS) {
@@ -672,13 +665,13 @@ export class AccountStore {
     const targetCliStore = path.join(targetHome, '.gemini', AGY_CLI_STORE)
     // The OAuth child has exited. Recheck both trees rather than trusting paths checked before login.
     assertIndependentAccountHome(pendingHome)
-    if (authMethod === 'oauth-business' && !existing) this.writeBusinessSettings(pendingHome, local)
+    if (authMethod === 'oauth-business' && !existing && !proof) this.writeBusinessSettings(pendingHome, local)
     const previousId = withManagedDirectory(this.accountsRootDir, targetCliStore, false, readInstallationId)
     const now = Date.now()
     const proxyUrl = opts.proxyUrl === undefined ? existing?.proxyUrl : proxyChecked.value
     const record: ManagedAccountRecord = {
       id,
-      ...local, authMethod, authVerification:local.authStatus === 'logged_in' ? 'local_only' : 'unverified',
+      ...local, authMethod, authVerification: proof ? 'verified' : local.authStatus === 'logged_in' ? 'local_only' : 'unverified',
       label: cleanIdentityField(opts.label) ?? existing?.label ?? label,
       ...(email ? { email } : {}),
       enabled: existing?.enabled ?? true,
@@ -696,7 +689,7 @@ export class AccountStore {
           {dir:path.join(dir,'cache'), name:'acp-auth-state.json', json:name === canonicalStore ? {methodId:authMethod} : undefined})
       }
       leaves.push({dir:targetCliStore,name:'settings.json',json:this.mergedAuthSettings(targetHome,local,authMethod,pendingHome)})
-      replaceAuthLeaves(this.accountsRootDir,leaves,() => this.persist(nextList,this.defaultAccountEnabled,opts.targetAccountId ? this.preferredAccountId : id))
+      replaceAuthLeaves(this.accountsRootDir,leaves,() => this.persist(nextList,opts.targetAccountId ? this.preferredAccountId : id))
       this.cleanupPendingAccountHome(opts.pendingId)
       return {...record}
     }
@@ -715,7 +708,7 @@ export class AccountStore {
           try {
             renameSync(source, target)
             installed = true
-            this.persist(nextList, this.accounts.length === 0 ? false : this.defaultAccountEnabled, id)
+            this.persist(nextList, id)
           } catch (err) {
             if (installed) renameSync(target, source)
             if (backup) renameSync(backup, target)
@@ -758,17 +751,31 @@ export class AccountStore {
 
   setAuthVerification(id: string, authVerification: AccountVerificationStatus): void {
     const a = this.listManaged().find(a => a.id === id)
-    if (a && a.authVerification !== authVerification) this.persist(this.accounts.map(a => a.id === id ? {...a,authVerification} : a),this.defaultAccountEnabled)
+    if (a && a.authVerification !== authVerification) this.persist(this.accounts.map(a => a.id === id ? {...a,authVerification} : a))
   }
 
   prepareManualEnterpriseLogin(opts: { accountId?: string; label?: string; proxyUrl?: string; gcpProjectId?: string; gcpLocation?: string; bin?: string; reservedHostIds?: ReadonlySet<string> }): {accountId:string; manualCommand:string} {
+    if (process.platform === 'win32') {
+      throw new AccountStoreError('原生 Windows 宿主不支持企业终端登录命令，请在 Linux、macOS 或 WSL 宿主运行 DSH', 409)
+    }
     const proxy = validateProxyUrl(opts.proxyUrl)
     if (!proxy.ok || (opts.gcpProjectId !== undefined && !validateGcpProjectId(opts.gcpProjectId).ok) || (opts.gcpLocation !== undefined && !validateGcpLocation(opts.gcpLocation).ok)) throw new AccountStoreError('项目、区域或代理地址无效')
-    const account = opts.accountId ? this.listManaged().find(a => a.id === opts.accountId) : this.addAccount({label:opts.label ?? 'Google 企业账号', proxyUrl:opts.proxyUrl},opts.reservedHostIds)
-    if (!account || opts.reservedHostIds?.has(account.id)) throw new AccountStoreError('必须指定独立托管账号',404)
+    const defaultLabel = 'Google 企业账号'
+    const plain = opts.label === undefined && opts.proxyUrl === undefined && opts.gcpProjectId === undefined && opts.gcpLocation === undefined
+    const accounts = this.listManaged()
+    const existing = opts.accountId ? accounts.find(a => a.id === opts.accountId) : plain ? accounts.find(a =>
+      a.pendingManualAdd && a.enabled && a.label === defaultLabel && !a.proxyUrl && !a.email && !a.gcpProjectId && !a.gcpLocation && !a.userTier && !a.tierDisplayName &&
+      a.authMethod === 'oauth-business' && a.authStatus === 'not_logged_in' && a.authVerification === 'unverified' &&
+      !opts.reservedHostIds?.has(a.id) && this.hasManualPendingLogin(a.id) && !hasLocalOAuthTokenFile(this.resolveManagedAccountHome(a.id))) : undefined
+    if (opts.accountId && (!existing || opts.reservedHostIds?.has(opts.accountId))) throw new AccountStoreError('必须指定独立托管账号',404)
+    const account = existing ?? this.addAccount({label:opts.label ?? defaultLabel, proxyUrl:opts.proxyUrl},opts.reservedHostIds)
     const home = this.preparePendingAccountHome(`manual-${account.id}`)
-    if (!opts.accountId) {
-      this.persist(this.accounts.map(a => a.id === account.id ? {...a,authMethod:'oauth-business',authStatus:'not_logged_in',authVerification:'unverified'} : a),this.defaultAccountEnabled)
+    if (!existing) {
+      this.persist(this.accounts.map(a => a.id === account.id ? {...a,authMethod:'oauth-business',authStatus:'not_logged_in',authVerification:'unverified',
+        ...(plain ? {pendingManualAdd:true as const} : {})} : a))
+    } else if (!plain && existing.pendingManualAdd) {
+      // Explicit setup with a label, proxy or project is no longer the default onboarding intent.
+      this.persist(this.accounts.map(a => a.id === account.id ? {...a,pendingManualAdd:undefined} : a))
     }
     // Optional routing hints are isolated settings, never proof of auth or entitlement.
     // Do not seed auth.type before OAuth: agy must show its native sign-in wizard.
@@ -790,17 +797,21 @@ export class AccountStore {
     return {accountId:account.id, manualCommand:cmd}
   }
 
-  syncManagedAccountAuthFromDisk(id: string): ManagedAccountRecord {
+  hasManualPendingLogin(id: string): boolean {
+    return Boolean(lstatSync(this.resolvePendingAccountHome(`manual-${id}`), { throwIfNoEntry: false }))
+  }
+
+  syncManagedAccountAuthFromDisk(id: string, includeManualPending = true): ManagedAccountRecord {
     const existing = this.listManaged().find(a => a.id === id)
     if (!existing) throw new AccountStoreError('未找到托管账号',404)
-    const pendingId = `manual-${id}`, pending = this.resolvePendingAccountHome(pendingId)
-    if (lstatSync(pending,{throwIfNoEntry:false})) return this.commitPendingAccount({pendingId, targetAccountId:id, authMethod:'oauth-business'})
+    if (includeManualPending && this.hasManualPendingLogin(id)) return this.commitPendingAccount({pendingId: `manual-${id}`, targetAccountId:id, authMethod:'oauth-business'})
     const home = this.ensureManagedAccountHome(id)
     const auth = readAccountAuthFromHome(home)
     if (auth.authMethod === 'oauth-business' && auth.authStatus === 'logged_in') this.writeBusinessSettings(home,auth)
     const updated: ManagedAccountRecord = {...existing, email:undefined, gcpProjectId:undefined, gcpLocation:undefined, userTier:undefined, tierDisplayName:undefined, ...auth,
+      ...(auth.authStatus === 'logged_in' ? {pendingManualAdd:undefined} : {}),
       authMethod:auth.authMethod ?? existing.authMethod, authVerification: auth.authStatus === 'logged_in' ? 'local_only' : 'unverified', updatedAt:Date.now()}
-    this.persist(this.accounts.map(a => a.id === id ? updated : a),this.defaultAccountEnabled); return updated
+    this.persist(this.accounts.map(a => a.id === id ? updated : a)); return updated
   }
 
   addAccount(
@@ -852,11 +863,11 @@ export class AccountStore {
       createdAt: now,
       updatedAt: now,
     }
-    this.persist([...this.accounts, record], this.defaultAccountEnabled)
+    this.persist([...this.accounts, record])
     return { ...record }
   }
 
-  updateAccount(body: Record<string, unknown>): ManagedAccountRecord | { id: typeof DEFAULT_ACCOUNT_ID; enabled: boolean } {
+  updateAccount(body: Record<string, unknown>): ManagedAccountRecord {
     this.ensureLoaded()
     const parsed = validateManagedAccountUpdateInput(body)
     if (!parsed.ok) {
@@ -864,14 +875,6 @@ export class AccountStore {
     }
 
     const { accountId, label, enabled, proxyUrl } = parsed.value
-    if (accountId === DEFAULT_ACCOUNT_ID) {
-      if (enabled === undefined) {
-        throw new AccountStoreError('本机默认账号仅支持切换启用/停用状态', 400)
-      }
-      this.persist(this.accounts, enabled, !enabled && accountId === this.preferredAccountId ? null : this.preferredAccountId)
-      return { id: DEFAULT_ACCOUNT_ID, enabled }
-    }
-
     const idx = this.accounts.findIndex((a) => a.id === accountId)
     if (idx === -1) {
       throw new AccountStoreError(`未找到托管账号 "${accountId}"（配置文件托管的账号请在宿主配置中修改）`, 404)
@@ -893,22 +896,19 @@ export class AccountStore {
 
     const nextList = [...this.accounts]
     nextList[idx] = updated
-    this.persist(nextList, this.defaultAccountEnabled, !updated.enabled && accountId === this.preferredAccountId ? null : this.preferredAccountId)
+    this.persist(nextList, !updated.enabled && accountId === this.preferredAccountId ? null : this.preferredAccountId)
     return { ...updated }
   }
 
   removeAccount(accountId: string, opts?: { purgeData?: boolean }): boolean {
     this.ensureLoaded()
     const clean = accountId.trim().toLowerCase()
-    if (clean === DEFAULT_ACCOUNT_ID) {
-      throw new AccountStoreError('本机默认账号不可删除，如需停用请点击「停用」', 400)
-    }
     const idx = this.accounts.findIndex((a) => a.id === clean)
     if (idx === -1) {
       throw new AccountStoreError(`未找到托管账号 "${clean}"`, 404)
     }
     const nextList = this.accounts.filter((a) => a.id !== clean)
-    this.persist(nextList, this.defaultAccountEnabled, clean === this.preferredAccountId ? null : this.preferredAccountId)
+    this.persist(nextList, clean === this.preferredAccountId ? null : this.preferredAccountId)
 
     this.cleanupPendingAccountHome(`manual-${clean}`)
     if (opts?.purgeData) {
@@ -949,7 +949,7 @@ export class AccountStore {
   }
 
   /**
-   * Merges the machine default profile, read-only host config accounts, and console-managed isolated accounts
+   * Merges read-only host config accounts and console-managed isolated accounts
    * into the effective profile list consumed by `MultiAccountPool`.
    */
   buildEffectiveProfiles(hostAccounts: readonly AccountProfileConfig[] = []): AccountProfileConfig[] {
@@ -957,23 +957,12 @@ export class AccountStore {
     const profiles: AccountProfileConfig[] = []
     const seen = new Set<string>()
 
-    const hostHasDefault = hostAccounts.some((a) => a.id === DEFAULT_ACCOUNT_ID)
-    if (!hostHasDefault) {
-      profiles.push({
-        id: DEFAULT_ACCOUNT_ID,
-        label: '本机默认账号',
-        enabled: this.defaultAccountEnabled,
-        source: 'default',
-      })
-      seen.add(DEFAULT_ACCOUNT_ID)
-    }
-
     for (const hostAcc of hostAccounts) {
       if (!hostAcc.id || seen.has(hostAcc.id)) continue
       seen.add(hostAcc.id)
       profiles.push({
         ...hostAcc,
-        source: hostAcc.source ?? 'host',
+        source: 'host',
       })
     }
 

@@ -6,7 +6,6 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type {
   AccountHealthSnapshot,
-  AccountLoginSessionSnapshot,
   StatusSnapshot,
 } from '../src/common/types.ts'
 import { AccountCard } from '../src/client/account-card.ts'
@@ -17,25 +16,13 @@ import {
   formatEnterpriseMetaParts,
   shouldAutoFetchQuota,
 } from '../src/client/account-display.ts'
-import { AccountsPanel, BusinessStartFallbackBanner, ManualLoginFallbackPanel } from '../src/client/accounts-panel.ts'
+import { AccountsPanel, ManualEnterpriseLoginPanel } from '../src/client/accounts-panel.ts'
 import {
-  SESSION_ENDED_HINT,
-  applyLoginTransition,
-  mergePrivateLoginSnapshot,
-  resolveLoginStartOutcome,
-  resolveSubmissionWithConflictSync,
-  resolveWizardDisplay,
-  shouldSyncPrivateLoginOnSseChange,
+  MAX_PRIVATE_SYNC_CATCHUPS, SESSION_ENDED_HINT, createPrivateLoginSyncController, createVolatileLoginOwnerStore,
+  resolveLoginStartOutcome, resolveRehydratedLoginResponse, resolveSubmissionWithConflictSync, resolveWizardDisplay,
+  windowLoginOwnerStore, type LoginSessionSnapshot,
 } from '../src/client/enterprise-login-state.ts'
-import {
-  fetchAccountLoginState,
-  postJson,
-  prepareManualEnterpriseLogin,
-  refreshAccountAuth,
-  startAccountLogin,
-  submitAccountLoginCode,
-  submitAccountLoginStep,
-} from '../src/client/panel-actions.ts'
+import { cancelAccountLogin, fetchAccountLoginState, prepareManualEnterpriseLogin, refreshAccountAuth, startPersonalAccountLogin, submitAccountLoginCode } from '../src/client/panel-actions.ts'
 
 const now = 1_750_000_000_000
 
@@ -93,430 +80,97 @@ function makeStatus(accounts: AccountHealthSnapshot[]): StatusSnapshot {
   }
 }
 
-function makeLogin(overrides: Partial<AccountLoginSessionSnapshot> = {}): AccountLoginSessionSnapshot {
+function makeLogin(overrides: Partial<LoginSessionSnapshot> = {}): LoginSessionSnapshot {
   return {
     loginId: 'secret-login-id-123',
-    accountId: 'pending-biz-1',
-    accountLabel: '新企业号',
+    accountId: 'pending-personal',
+    accountLabel: '新个人号',
     isNewAccount: true,
-    authMethod: 'oauth-business',
+    authMethod: 'oauth-personal',
     state: 'awaiting_code',
     stepVersion: 1,
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=private-token',
-    message: '请在浏览器完成企业号授权',
+    message: '请在浏览器完成授权',
     startedAt: now,
     expiresAt: now + 600_000,
     ...overrides,
   }
 }
 
-test('panel-actions covers enterprise login start, state, code, multi-step, manual prepare, and refresh-auth APIs', async () => {
-  const calls: Array<{ url: string; method: string; body?: unknown }> = []
-  const biz = makeBusinessAccount()
-  const status = makeStatus([biz])
-  const login = makeLogin({ state: 'awaiting_subscription', stepVersion: 2 })
+const renderPanel = (serverPlatform: string, accounts = [makeBusinessAccount()], activeLogin?: LoginSessionSnapshot) =>
+  renderToStaticMarkup(React.createElement(AccountsPanel, { accounts, serverPlatform, activeLogin, applyStatus: () => {} })) as string
 
-  const mockFetch: typeof fetch = async (input, init) => {
-    const url = String(input)
-    const method = init?.method ?? 'GET'
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined
-    calls.push({ url, method, body })
+function button(html: string, text: string): string {
+  const result = [...html.matchAll(/<button\b[^>]*>[^<]*<\/button>/g)].map(m => m[0]).find(tag => tag.endsWith(`>${text}</button>`))
+  assert.ok(result, `missing button: ${text}`)
+  return result
+}
 
-    if (url.startsWith('/plugins/agy-acp/accounts/login/state')) {
-      if (url.includes('missing-id')) {
-        return Response.json({ error: '登录会话不存在' }, { status: 404 })
-      }
-      return Response.json({ ok: true, login, status })
-    }
-    if (url === '/plugins/agy-acp/accounts/manual-login/prepare') {
-      return Response.json({
-        ok: true,
-        accountId: 'corp-gcp',
-        manualCommand: "env -i HOME='/tmp/sandbox' agy",
-        status,
-      })
-    }
-    if (url === '/plugins/agy-acp/accounts/refresh-auth') {
-      return Response.json({ ok: true, status })
-    }
-    return Response.json({ ok: true, login, status })
-  }
-
-  const started = await startAccountLogin(
-    {
-      authMethod: 'oauth-business',
-      label: '研发企业号',
-      proxyUrl: 'http://127.0.0.1:7890',
-      gcpProjectId: 'acme-genai-prod',
-      gcpLocation: 'eu',
-    },
-    mockFetch,
-  )
-  assert.equal(started.ok, true)
-  assert.equal(started.login?.loginId, login.loginId)
-  assert.deepEqual(calls.at(-1), {
-    url: '/plugins/agy-acp/accounts/login/start',
-    method: 'POST',
-    body: {
-      authMethod: 'oauth-business',
-      label: '研发企业号',
-      proxyUrl: 'http://127.0.0.1:7890',
-      gcpProjectId: 'acme-genai-prod',
-      gcpLocation: 'eu',
-    },
-  })
-
-  const stateOk = await fetchAccountLoginState('secret-login-id-123', mockFetch)
-  assert.equal(stateOk.ok, true)
-  assert.equal(stateOk.notFound, undefined)
-  assert.equal(stateOk.login?.state, 'awaiting_subscription')
-  assert.equal(calls.at(-1)?.url, '/plugins/agy-acp/accounts/login/state?loginId=secret-login-id-123')
-  assert.equal(calls.at(-1)?.method, 'GET')
-
-  const state404 = await fetchAccountLoginState('missing-id', mockFetch)
-  assert.equal(state404.ok, false)
-  assert.equal(state404.notFound, true)
-
-  const codeRes = await submitAccountLoginCode('secret-login-id-123', '4/auth-code', mockFetch)
-  assert.equal(codeRes.ok, true)
-  assert.deepEqual(calls.at(-1), {
-    url: '/plugins/agy-acp/accounts/login/code',
-    method: 'POST',
-    body: { loginId: 'secret-login-id-123', code: '4/auth-code' },
-  })
-
-  await submitAccountLoginStep(
-    { loginId: 'secret-login-id-123', stepVersion: 2, action: 'select_subscription', subscriptionId: 'sub-0' },
-    mockFetch,
-  )
-  assert.deepEqual(calls.at(-1), {
-    url: '/plugins/agy-acp/accounts/login/step',
-    method: 'POST',
-    body: { loginId: 'secret-login-id-123', stepVersion: 2, action: 'select_subscription', subscriptionId: 'sub-0' },
-  })
-
-  await submitAccountLoginStep(
-    { loginId: 'secret-login-id-123', stepVersion: 2, action: 'manual_project' },
-    mockFetch,
-  )
-  assert.deepEqual(calls.at(-1)?.body, {
-    loginId: 'secret-login-id-123',
-    stepVersion: 2,
-    action: 'manual_project',
-  })
-
-  await submitAccountLoginStep(
-    {
-      loginId: 'secret-login-id-123',
-      stepVersion: 3,
-      action: 'manual_project',
-      gcpProjectId: 'acme-genai-prod',
-      gcpLocation: 'global',
-    },
-    mockFetch,
-  )
-  assert.deepEqual(calls.at(-1)?.body, {
-    loginId: 'secret-login-id-123',
-    stepVersion: 3,
-    action: 'manual_project',
-    gcpProjectId: 'acme-genai-prod',
-    gcpLocation: 'global',
-  })
-
-  await submitAccountLoginStep(
-    { loginId: 'secret-login-id-123', stepVersion: 4, action: 'confirm_self_assign', confirm: true },
-    mockFetch,
-  )
-  assert.deepEqual(calls.at(-1)?.body, {
-    loginId: 'secret-login-id-123',
-    stepVersion: 4,
-    action: 'confirm_self_assign',
-    confirm: true,
-  })
-
-  const manual = await prepareManualEnterpriseLogin(
-    { accountId: 'corp-gcp', gcpProjectId: 'acme-genai-prod', gcpLocation: 'us' },
-    mockFetch,
-  )
-  assert.equal(manual.ok, true)
-  assert.equal(manual.accountId, 'corp-gcp')
-  assert.match(manual.manualCommand ?? '', /^env -i /)
-  assert.deepEqual(calls.at(-1), {
-    url: '/plugins/agy-acp/accounts/manual-login/prepare',
-    method: 'POST',
-    body: { accountId: 'corp-gcp', gcpProjectId: 'acme-genai-prod', gcpLocation: 'us' },
-  })
-
-  const refreshed = await refreshAccountAuth('corp-gcp', mockFetch)
-  assert.equal(refreshed.ok, true)
-  assert.equal(refreshed.status?.accounts[0]?.authVerification, 'verified')
-  assert.deepEqual(calls.at(-1), {
-    url: '/plugins/agy-acp/accounts/refresh-auth',
-    method: 'POST',
-    body: { accountId: 'corp-gcp' },
-  })
+test('enterprise add and re-login have exactly one terminal entry; only the DSH host platform gates it', t => {
+  // A Windows browser connected to a Linux DSH host is supported.
+  t.mock.getter(globalThis, 'navigator', () => ({ platform: 'Win32', userAgent: 'Windows NT 10.0' } as Navigator))
+  const linux = renderPanel('linux')
+  assert.doesNotMatch(button(linux, '+ 添加企业号（终端）'), /disabled/)
+  assert.doesNotMatch(button(linux, '在终端重新登录'), /disabled/)
+  assert.doesNotMatch(linux, /原生 Windows|兜底|引导登录 研发企业号|企业号 Google Cloud 项目登录向导/)
+  const windows = renderPanel('win32')
+  assert.match(button(windows, '+ 添加企业号（终端）'), /disabled/)
+  assert.match(button(windows, '在终端重新登录'), /disabled/)
+  assert.doesNotMatch(button(windows, '+ 添加个人号'), /disabled/)
+  assert.match(windows, />原生 Windows 宿主暂不支持企业号终端登录/)
+  assert.match(windows, /个人网页登录尚未在原生 Windows 完整验证/)
+  assert.doesNotMatch(button(windows, '刷新认证状态'), /disabled/)
+  const pending = makeBusinessAccount({ email: undefined, authVerification: 'unverified', authStatus: 'not_logged_in' })
+  assert.doesNotMatch(button(renderPanel('linux', [pending]), '在终端登录'), /disabled/)
 })
 
-test('redacted SSE activeLogin NEVER overwrites window-owned localLogin private fields and renders read-only hint in other windows', () => {
-  const privateLocal = makeLogin({
-    loginId: 'private-cap-id',
-    state: 'awaiting_subscription',
-    stepVersion: 2,
-    authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=secret',
-    subscriptions: [
-      { id: 'sub-0', label: 'Engineering Enterprise', projectId: 'eng-proj-1', location: 'global' },
-    ],
-    canEnterProjectManually: true,
-    selfAssignPrompt: 'Self-assign license?',
-    manualCommand: "env -i HOME='/isolated' agy",
-  })
-
-  const redactedSse: AccountLoginSessionSnapshot = {
-    loginId: '',
-    accountId: privateLocal.accountId,
-    accountLabel: privateLocal.accountLabel,
-    authMethod: 'oauth-business',
-    state: 'awaiting_subscription',
-    stepVersion: 2,
-    message: 'Google 账号登录',
-    startedAt: now,
-    expiresAt: now + 600_000,
-    isNewAccount: true,
+test('even a private legacy enterprise snapshot cannot open a web step, while personal OAuth keeps its URL and callback field', () => {
+  for (const state of ['awaiting_code', 'awaiting_terminal', 'awaiting_subscription', 'failed'] as const) {
+    const legacy = makeLogin({ state, authMethod: 'oauth-business', manualCommand: 'legacy-private-cmd' })
+    assert.doesNotMatch(renderPanel('linux', [], legacy), /Google 账号登录向导|Google 授权码或回调网址|legacy-private-cmd|private-token|重新打开 Google 登录页/)
+    assert.equal(resolveLoginStartOutcome({ ok: true, login: legacy }).openAuthUrl, undefined)
+    assert.equal(resolveRehydratedLoginResponse(legacy.loginId, { ok: true, login: legacy }, [], { activeLoginId: legacy.loginId }).clearOwnership, true)
   }
-
-  // Merging redacted SSE snapshot must keep ALL private fields intact
-  const merged = mergePrivateLoginSnapshot(privateLocal, redactedSse)
-  assert.equal(merged, privateLocal)
-  assert.equal(merged?.loginId, 'private-cap-id')
-  assert.equal(merged?.authUrl, privateLocal.authUrl)
-  assert.deepEqual(merged?.subscriptions, privateLocal.subscriptions)
-  assert.equal(merged?.selfAssignPrompt, privateLocal.selfAssignPrompt)
-  assert.equal(merged?.manualCommand, privateLocal.manualCommand)
-
-  // Stale stepVersion from an older response must not roll back a newer localLogin
-  const stalePrivate = { ...privateLocal, stepVersion: 1, state: 'awaiting_code' as const }
-  assert.equal(mergePrivateLoginSnapshot(privateLocal, stalePrivate), privateLocal)
-
-  // Wizard display keeps interactive localLogin when present
-  const ownedMode = resolveWizardDisplay(privateLocal, redactedSse)
-  assert.equal(ownedMode.kind, 'interactive')
-  if (ownedMode.kind === 'interactive') {
-    assert.equal(ownedMode.login.loginId, 'private-cap-id')
-    assert.equal(ownedMode.login.subscriptions?.length, 1)
+  for (const platform of ['linux', 'win32']) {
+    const personal = makeLogin()
+    const html = renderPanel(platform, [], personal)
+    assert.match(html, /Google 账号登录向导/)
+    assert.match(html, /Google 授权码或回调网址/)
+    assert.match(html, /打开 Google 登录页 ↗/)
+    assert.match(html, /提交完成登录/)
+    assert.match(html, /专属代理/)
+    assert.equal(resolveLoginStartOutcome({ ok: true, login: personal }).openAuthUrl, personal.authUrl)
   }
-
-  // Same state & stepVersion on SSE does not require redundant private fetch
-  assert.equal(shouldSyncPrivateLoginOnSseChange(privateLocal, redactedSse, redactedSse), false)
-  // Step version or state advance on SSE triggers private state sync
-  assert.equal(
-    shouldSyncPrivateLoginOnSseChange(privateLocal, redactedSse, { ...redactedSse, stepVersion: 3, state: 'awaiting_project' }),
-    true,
-  )
-  // SSE activeLogin cleared while localLogin still active triggers private state sync
-  assert.equal(shouldSyncPrivateLoginOnSseChange(privateLocal, redactedSse, null), true)
-
-  // Another window with NO localLogin sees a concise read-only banner + cancel button (never an editable form)
-  const otherMode = resolveWizardDisplay(null, redactedSse)
-  assert.equal(otherMode.kind, 'other_window')
-  const otherHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, {
-      accounts: [],
-      activeLogin: redactedSse,
-      applyStatus: () => {},
-    }),
-  )
-  assert.match(otherHtml, /另一窗口正在进行登录，请在该窗口完成或点击取消/)
-  assert.match(otherHtml, />取消登录<\/button>/)
-  assert.doesNotMatch(otherHtml, /粘贴授权码|提交并继续下一步|选择此订阅/)
 })
 
-test('enterprise wizard multi-step transitions never close prematurely and render every stage cleanly', () => {
-  const baseAccounts: AccountHealthSnapshot[] = []
-  const step0 = makeLogin({ state: 'awaiting_code', stepVersion: 0 })
-
-  // Stage 1: awaiting_code -> renders business title, next-step CTA, and SSH fallback
-  const codeHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, { accounts: baseAccounts, activeLogin: step0, applyStatus: () => {} }),
-  )
-  assert.match(codeHtml, /\+ 添加个人号/)
-  assert.match(codeHtml, /\+ 添加企业号（GCP 项目）/)
-  assert.match(codeHtml, /企业号 · Google Cloud 项目登录/)
-  assert.match(codeHtml, /打开 Google 登录页/)
-  assert.match(codeHtml, /复制登录链接（适合无痕窗口）/)
-  assert.match(codeHtml, /提交并继续下一步/)
-  assert.match(codeHtml, /在 SSH 终端手动登录（兜底）/)
-
-  // Submitting code for enterprise advances to awaiting_subscription (must NOT close wizard)
-  const subSnapshot = makeLogin({
-    state: 'awaiting_subscription',
-    stepVersion: 1,
-    subscriptions: [
-      { id: 'sub-0', label: 'Engineering Gemini', projectId: 'eng-prod-01', location: 'global', detail: '组织订阅' },
-      { id: 'sub-1', label: 'Research Lab', projectId: 'res-eu-02', location: 'eu' },
-    ],
-    canEnterProjectManually: true,
-    message: '请选择企业订阅或手动填写项目',
-  })
-  const t1 = applyLoginTransition(step0, { ok: true, login: subSnapshot }, baseAccounts, 0, 'err')
-  assert.equal(t1.completed, false)
-  assert.equal(t1.nextLocalLogin?.state, 'awaiting_subscription')
-  assert.equal(t1.nextLocalLogin?.subscriptions?.length, 2)
-
-  const subHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, { accounts: baseAccounts, activeLogin: t1.nextLocalLogin, applyStatus: () => {} }),
-  )
-  assert.match(subHtml, /第 2 步 · 选择企业订阅/)
-  assert.match(subHtml, /Engineering Gemini/)
-  assert.match(subHtml, /项目 eng-prod-01 · 区域 global · 组织订阅/)
-  assert.match(subHtml, /Research Lab/)
-  assert.match(subHtml, /选择此订阅/)
-  assert.match(subHtml, /找不到订阅？手动输入 Google Cloud 项目 ID/)
-
-  // Stage 2B: awaiting_project -> project input + global/us/eu location select, NEVER Pay As You Go
-  const projSnapshot = makeLogin({
-    state: 'awaiting_project',
-    stepVersion: 2,
-    gcpProjectId: 'acme-genai-prod',
-    gcpLocation: 'global',
-    message: '请输入 Google Cloud 项目 ID 与区域',
-  })
-  const t2 = applyLoginTransition(t1.nextLocalLogin!, { ok: true, login: projSnapshot }, baseAccounts, 0, 'err')
-  assert.equal(t2.completed, false)
-  assert.equal(t2.nextLocalLogin?.state, 'awaiting_project')
-
-  const projHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, { accounts: baseAccounts, activeLogin: t2.nextLocalLogin, applyStatus: () => {} }),
-  )
-  assert.match(projHtml, /第 2 步 · 填写 GCP 项目/)
-  assert.match(projHtml, /aria-label="Google Cloud 项目 ID"/)
-  assert.match(projHtml, /value="acme-genai-prod"/)
-  assert.match(projHtml, /aria-label="Google Cloud 区域"/)
-  assert.match(projHtml, /value="global"[^>]*selected=""/)
-  assert.match(projHtml, /value="us"/)
-  assert.match(projHtml, /value="eu"/)
-  assert.match(projHtml, /确认项目并继续/)
-  assert.doesNotMatch(projHtml, /Pay As You Go|按量付费/)
-
-  // Stage 3: awaiting_self_assign -> explicit manual confirmation buttons
-  const assignSnapshot = makeLogin({
-    state: 'awaiting_self_assign',
-    stepVersion: 3,
-    selfAssignPrompt: 'Google 询问是否为 dev@company.example 自助分配 Gemini Enterprise 许可？',
-    message: '等待确认自助分配许可',
-  })
-  const t3 = applyLoginTransition(t2.nextLocalLogin!, { ok: true, login: assignSnapshot }, baseAccounts, 0, 'err')
-  assert.equal(t3.completed, false)
-  assert.equal(t3.nextLocalLogin?.state, 'awaiting_self_assign')
-
-  const assignHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, { accounts: baseAccounts, activeLogin: t3.nextLocalLogin, applyStatus: () => {} }),
-  )
-  assert.match(assignHtml, /需要你手动确认企业许可分配/)
-  assert.match(assignHtml, /自助分配 Gemini Enterprise 许可/)
-  assert.match(assignHtml, />确认分配许可<\/button>/)
-  assert.match(assignHtml, />取消<\/button>/)
-
-  // Stage 4: verifying -> progress message
-  const verifyingHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, {
-      accounts: baseAccounts,
-      activeLogin: makeLogin({ state: 'verifying', stepVersion: 4 }),
-      applyStatus: () => {},
-    }),
-  )
-  assert.match(verifyingHtml, /正在保存并在线验证…/)
-
-  // Stage 5: succeeded -> closes wizard and differentiates verified vs local_only banners
-  const verifiedAccount = makeBusinessAccount({ id: 'corp-gcp', label: 'Work GCP', authVerification: 'verified' })
-  const tVerified = applyLoginTransition(
-    t3.nextLocalLogin!,
-    {
-      ok: true,
-      login: makeLogin({ state: 'succeeded', stepVersion: 4, accountId: 'corp-gcp', accountLabel: 'Work GCP' }),
-      status: makeStatus([verifiedAccount]),
-    },
-    baseAccounts,
-    0,
-    'err',
-  )
-  assert.equal(tVerified.completed, true)
-  assert.equal(tVerified.nextLocalLogin, null)
-  assert.match(tVerified.bannerMessage ?? '', /已在线验证并刷新模型列表/)
-
-  const localOnlyAccount = makeBusinessAccount({ id: 'corp-local', label: 'Offline GCP', authVerification: 'local_only' })
-  const tLocalOnly = applyLoginTransition(
-    t3.nextLocalLogin!,
-    {
-      ok: true,
-      login: makeLogin({ state: 'succeeded', stepVersion: 4, accountId: 'corp-local', accountLabel: 'Offline GCP' }),
-      status: makeStatus([localOnlyAccount]),
-    },
-    baseAccounts,
-    0,
-    'err',
-  )
-  assert.equal(tLocalOnly.completed, true)
-  assert.equal(tLocalOnly.nextLocalLogin, null)
-  assert.match(tLocalOnly.bannerMessage ?? '', /凭据已保存，在线验证待完成/)
-  assert.match(tLocalOnly.bannerMessage ?? '', /刷新状态/)
-
-  // 404 on existing account re-login must NEVER masquerade as success even when the account was already logged_in
-  const existingRelogin = makeLogin({ isNewAccount: false, accountId: 'corp-gcp', accountLabel: 'Work GCP' })
-  const t404Existing = applyLoginTransition(
-    existingRelogin,
-    { ok: false, httpStatus: 404, notFound: true },
-    [verifiedAccount],
-    1,
-    'err',
-  )
-  assert.equal(t404Existing.completed, false)
-  assert.equal(t404Existing.nextLocalLogin, null)
-  assert.equal(t404Existing.bannerMessage, SESSION_ENDED_HINT)
-  assert.doesNotMatch(t404Existing.bannerMessage ?? '', /已在线验证|已重新登录|登录成功/)
-
-  // 404 on a brand-new account succeeds ONLY when that new account has actually appeared in accounts
-  const newAccount404Appeared = applyLoginTransition(
-    makeLogin({ isNewAccount: true, accountId: 'corp-gcp', accountLabel: 'Work GCP' }),
-    { ok: false, httpStatus: 404, notFound: true },
-    [verifiedAccount],
-    0,
-    'err',
-  )
-  assert.equal(newAccount404Appeared.completed, true)
-  assert.equal(newAccount404Appeared.nextLocalLogin, null)
-  assert.match(newAccount404Appeared.bannerMessage ?? '', /已在线验证/)
-
-  const newAccount404Missing = applyLoginTransition(
-    makeLogin({ isNewAccount: true, accountId: 'pending-missing', accountLabel: '新企业号' }),
-    { ok: false, httpStatus: 404, notFound: true },
-    [],
-    0,
-    'err',
-  )
-  assert.equal(newAccount404Missing.completed, false)
-  assert.equal(newAccount404Missing.nextLocalLogin, null)
-  assert.equal(newAccount404Missing.bannerMessage, SESSION_ENDED_HINT)
-
-  // Failed business wizard highlights SSH terminal fallback
-  const failedHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, {
-      accounts: baseAccounts,
-      activeLogin: makeLogin({
-        state: 'failed',
-        message: '页面引导超时，请在隔离终端完成登录',
-        manualCommand: "env -i HOME='/tmp/iso' agy",
-      }),
-      applyStatus: () => {},
-    }),
-  )
-  assert.match(failedHtml, /agy-acp-wizard-fallback--highlight/)
-  assert.match(failedHtml, /env -i HOME=&#x27;\/tmp\/iso&#x27; agy/)
-  assert.match(failedHtml, /复制终端命令/)
+test('personal web calls and manual enterprise calls use distinct endpoints; a re-login keeps its account ID', async () => {
+  const calls: Array<[string, unknown]> = []
+  const request: typeof fetch = async (url, init) => {
+    calls.push([String(url).replace('/plugins/agy-acp/accounts/', ''), init?.body && JSON.parse(String(init.body))])
+    return Response.json({ ok: true, login: makeLogin(), accountId: 'corp-gcp', manualCommand: 'isolated-command', status: makeStatus([makeBusinessAccount()]) })
+  }
+  await startPersonalAccountLogin(undefined, request)
+  await startPersonalAccountLogin({ accountId: 'alice', proxyUrl: 'http://localhost:1234' }, request)
+  await submitAccountLoginCode('p1', 'callback', request)
+  await fetchAccountLoginState('p1', request)
+  await cancelAccountLogin('p1', request)
+  const prepared = await prepareManualEnterpriseLogin({}, request)
+  assert.equal(prepared.manualCommand, 'isolated-command')
+  await prepareManualEnterpriseLogin({ accountId: prepared.accountId }, request)
+  await refreshAccountAuth(prepared.accountId!, 'current', request)
+  const verified = await refreshAccountAuth(prepared.accountId!, undefined, request)
+  assert.equal(verified.status?.accounts[0]?.authVerification, 'verified')
+  assert.deepEqual(calls, [
+    ['login/start', { authMethod: 'oauth-personal' }], ['login/start', { authMethod: 'oauth-personal', accountId: 'alice', proxyUrl: 'http://localhost:1234' }],
+    ['login/code', { loginId: 'p1', code: 'callback' }], ['login/state?loginId=p1', undefined], ['login/cancel', { loginId: 'p1' }],
+    ['manual-login/prepare', {}], ['manual-login/prepare', { accountId: 'corp-gcp' }],
+    ['refresh-auth', { accountId: 'corp-gcp', source: 'current' }], ['refresh-auth', { accountId: 'corp-gcp' }],
+  ])
 })
 
-test('ManualLoginFallbackPanel renders isolated SSH command and takeover CTA, and outcome messages distinguish verified vs local_only', () => {
+test('ManualEnterpriseLoginPanel renders isolated local terminal command and takeover CTA, and outcome messages distinguish verified vs local_only', () => {
   const html = renderToStaticMarkup(
-    React.createElement(ManualLoginFallbackPanel, {
+    React.createElement(ManualEnterpriseLoginPanel, {
       manualLogin: {
         accountId: 'corp-gcp',
         accountLabel: '研发企业号',
@@ -530,8 +184,10 @@ test('ManualLoginFallbackPanel renders isolated SSH command and takeover CTA, an
       onClose: () => {},
     }),
   )
-  assert.match(html, /SSH 终端手动登录 · 研发企业号/)
-  assert.match(html, /企业号隔离目录兜底/)
+  assert.match(html, /企业号终端登录 · 研发企业号/)
+  assert.match(html, /在运行 DSH 的机器上打开终端/)
+  assert.match(html, /若 DSH 在远端，可通过 SSH 连接/)
+  assert.doesNotMatch(html, /兜底/)
   assert.match(html, /env -i HOME=/)
   assert.match(html, />复制终端命令<\/button>/)
   assert.match(html, />我已在终端完成登录，刷新接管<\/button>/)
@@ -573,8 +229,8 @@ test('AccountCard renders enterprise badges, GCP metadata, verified vs local_onl
   assert.match(verifiedHtml, /agy-acp-pill--info[^>]*>企业号 · GCP<\/span>/)
   assert.match(verifiedHtml, /agy-acp-pill--success[^>]*>已在线验证<\/span>/)
   assert.match(verifiedHtml, /项目 acme-genai-prod · 区域 us · 计划 Gemini Enterprise/)
-  assert.match(verifiedHtml, /aria-label="刷新 研发企业号 的认证状态"[^>]*>刷新状态<\/button>/)
-  assert.match(verifiedHtml, /aria-label="终端登录 研发企业号"[^>]*>终端登录<\/button>/)
+  assert.match(verifiedHtml, /aria-label="刷新 研发企业号 的认证状态"[^>]*>刷新认证状态<\/button>/)
+  assert.match(verifiedHtml, /aria-label="终端登录 研发企业号"[^>]*>在终端重新登录<\/button>/)
   assert.match(verifiedHtml, /企业号不适用个人配额直查/)
   assert.match(verifiedHtml, /<button[^>]*disabled=""[^>]*aria-label="刷新 研发企业号 的配额"/)
 
@@ -590,8 +246,8 @@ test('AccountCard renders enterprise badges, GCP metadata, verified vs local_onl
   assert.match(localOnlyHtml, /agy-acp-pill--warn[^>]*>已保存 · 待在线验证<\/span>/)
   assert.doesNotMatch(localOnlyHtml, />已在线验证<\/span>/)
   assert.match(localOnlyHtml, /项目 acme-genai-prod · 区域 us · 计划 paid/)
-  // Even standalone AccountCard without explicit onRefreshAuth renders "刷新状态" for managed business accounts
-  assert.match(localOnlyHtml, />刷新状态<\/button>/)
+  // Even standalone AccountCard without explicit onRefreshAuth renders "刷新认证状态" for managed business accounts
+  assert.match(localOnlyHtml, />刷新认证状态<\/button>/)
 
   // Personal account shows "个人号" badge and does not show business-only controls
   const personalHtml = renderToStaticMarkup(
@@ -612,305 +268,298 @@ test('AccountCard renders enterprise badges, GCP metadata, verified vs local_onl
     }),
   )
   assert.match(personalHtml, />个人号<\/span>/)
-  assert.doesNotMatch(personalHtml, /企业号 · GCP|已在线验证|已保存 · 待在线验证|>刷新状态<\/button>|>终端登录<\/button>/)
+  assert.doesNotMatch(personalHtml, /企业号 · GCP|已在线验证|已保存 · 待在线验证|>刷新认证状态<\/button>|>在终端重新登录<\/button>/)
 })
 
-test('new enterprise account can always launch SSH terminal fallback even when PTY start fails', async () => {
-  // Top action bar always offers direct SSH terminal enterprise login without waiting for PTY startup
-  const emptyPanelHtml = renderToStaticMarkup(
-    React.createElement(AccountsPanel, {
-      accounts: [],
-      agyFound: true,
-      applyStatus: () => {},
-    }),
-  )
-  assert.match(emptyPanelHtml, /\+ 添加企业号（GCP 项目）/)
-  assert.match(emptyPanelHtml, />终端登录企业号<\/button>/)
-
-  // Simulate PTY startup failure (e.g., missing python3 / unrecognized first screen / startup timeout)
-  const mockFetch: typeof fetch = async (input) => {
-    const url = String(input)
-    if (url === '/plugins/agy-acp/accounts/login/start') {
-      return Response.json(
-        { error: '未检测到 python3，无法启动企业号交互引导，请改用隔离终端手动登录' },
-        { status: 500 },
-      )
-    }
-    if (url === '/plugins/agy-acp/accounts/manual-login/prepare') {
-      return Response.json({
-        ok: true,
-        accountId: 'biz-new-1',
-        manualCommand: "env -i HOME='/var/dsh/accounts/biz-new-1' agy",
-      })
-    }
-    return Response.json({ ok: false }, { status: 404 })
-  }
-
-  const startRes = await startAccountLogin({ authMethod: 'oauth-business' }, mockFetch)
-  assert.equal(startRes.ok, false)
-  assert.equal(startRes.httpStatus, 500)
-  assert.equal(startRes.login, undefined)
-
-  const startOutcome = resolveLoginStartOutcome({ authMethod: 'oauth-business' }, startRes)
-  assert.equal(startOutcome.accepted, true)
-  assert.ok(startOutcome.businessStartFailure)
-  assert.match(startOutcome.businessStartFailure.message, /未检测到 python3/)
-
-  // Failure banner renders prominent SSH fallback CTA
-  const bannerHtml = renderToStaticMarkup(
-    React.createElement(BusinessStartFallbackBanner, {
-      failure: startOutcome.businessStartFailure,
-      preparing: false,
-      agyFound: true,
-      onStartManualLogin: () => {},
-      onDismiss: () => {},
-    }),
-  )
-  assert.match(bannerHtml, /agy-acp-wizard-fallback--highlight/)
-  assert.match(bannerHtml, /企业号页面引导启动失败/)
-  assert.match(bannerHtml, /未检测到 python3/)
-  assert.match(bannerHtml, />改用 SSH 终端手动登录（兜底）<\/button>/)
-
-  // Clicking the fallback CTA invokes prepareManualEnterpriseLogin and renders ManualLoginFallbackPanel
-  const prepared = await prepareManualEnterpriseLogin({}, mockFetch)
-  assert.equal(prepared.ok, true)
-  assert.equal(prepared.httpStatus, 200)
-  assert.equal(prepared.accountId, 'biz-new-1')
-  const manualHtml = renderToStaticMarkup(
-    React.createElement(ManualLoginFallbackPanel, {
-      manualLogin: {
-        accountId: prepared.accountId!,
-        accountLabel: prepared.accountId!,
-        manualCommand: prepared.manualCommand!,
-      },
-      copiedCommand: false,
-      refreshing: false,
-      feedback: '',
-      onCopyCommand: () => {},
-      onRefreshAuth: () => {},
-      onClose: () => {},
-    }),
-  )
-  assert.match(manualHtml, /env -i HOME=&#x27;\/var\/dsh\/accounts\/biz-new-1&#x27; agy/)
-  assert.match(manualHtml, />我已在终端完成登录，刷新接管<\/button>/)
-
-  // Stale or cancelled startAccountLogin response is ignored
-  const staleOutcome = resolveLoginStartOutcome(
-    { authMethod: 'oauth-business' },
-    { ok: true, login: makeLogin({ loginId: 'late-start-1' }) },
-    { isStaleRequest: true },
-  )
-  assert.equal(staleOutcome.accepted, false)
-  const cancelledOutcome = resolveLoginStartOutcome(
-    { authMethod: 'oauth-business' },
-    { ok: true, login: makeLogin({ loginId: 'cancelled-start-1' }) },
-    { cancelledLoginIds: new Set(['cancelled-start-1']) },
-  )
-  assert.equal(cancelledOutcome.accepted, false)
-})
-
-test('409 conflict automatically fetches private login state and smoothly advances to the latest step', async () => {
-  const loginId = 'biz-409-session'
-  let currentLocal: AccountLoginSessionSnapshot | null = makeLogin({
-    loginId,
-    state: 'awaiting_subscription',
-    stepVersion: 1,
-  })
-  const advancedSnapshot = makeLogin({
-    loginId,
-    state: 'awaiting_project',
-    stepVersion: 2,
-    gcpProjectId: 'acme-genai-prod',
-    gcpLocation: 'global',
-    message: '请输入 Google Cloud 项目 ID 与区域',
-  })
-
-  const fetchedUrls: string[] = []
-  const mockFetch: typeof fetch = async (input) => {
-    const url = String(input)
-    fetchedUrls.push(url)
-    if (url === '/plugins/agy-acp/accounts/login/step' || url === '/plugins/agy-acp/accounts/login/code') {
-      return Response.json({ error: '步骤版本已过期，请同步最新状态' }, { status: 409 })
-    }
-    if (url === `/plugins/agy-acp/accounts/login/state?loginId=${encodeURIComponent(loginId)}`) {
-      return Response.json({ ok: true, login: advancedSnapshot })
-    }
-    return Response.json({ error: 'not found' }, { status: 404 })
-  }
-
-  // Verify postJson & step/code helpers propagate httpStatus === 409
-  const rawPost = await postJson('/plugins/agy-acp/accounts/login/code', { loginId, code: 'abc' }, mockFetch)
-  assert.equal(rawPost.ok, false)
-  assert.equal(rawPost.httpStatus, 409)
-
-  const stepRes = await submitAccountLoginStep(
-    { loginId, stepVersion: 1, action: 'select_subscription', subscriptionId: 'sub-0' },
-    mockFetch,
-  )
-  assert.equal(stepRes.ok, false)
-  assert.equal(stepRes.httpStatus, 409)
-
-  const transition = await resolveSubmissionWithConflictSync(stepRes, {
-    requestLoginId: loginId,
-    requestStepVersion: 1,
-    getCurrentLocalLogin: () => currentLocal,
-    getActiveLoginId: () => loginId,
-    getCancelledLoginIds: () => new Set<string>(),
-    getCurrentAccounts: () => [],
-    prevAccountsCount: 0,
-    fallbackError: '步骤失败',
-    fetchLatestState: id => fetchAccountLoginState(id, mockFetch),
-  })
-
-  assert.equal(transition.ignored, undefined)
-  assert.equal(transition.completed, false)
-  assert.equal(transition.nextLocalLogin?.state, 'awaiting_project')
-  assert.equal(transition.nextLocalLogin?.stepVersion, 2)
-  assert.equal(transition.feedbackMessage, '')
-  assert.ok(fetchedUrls.includes(`/plugins/agy-acp/accounts/login/state?loginId=${loginId}`))
-
-  // 409 on code submit where server already finished on an existing logged_in account returns 404 -> never claims success
-  const existingRelogin = makeLogin({
-    loginId: 'relogin-409',
-    isNewAccount: false,
-    accountId: 'corp-gcp',
-    accountLabel: '研发企业号',
-    state: 'awaiting_code',
+test('same-window start and remount rehydration never flash other_window and preserve volatile loginId ownership', () => {
+  const redactedSse = makeLogin({
+    loginId: '',
+    authUrl: undefined,
+    state: 'starting',
     stepVersion: 0,
   })
-  const verifiedAccount = makeBusinessAccount({ id: 'corp-gcp', authStatus: 'logged_in', authVerification: 'verified' })
-  const reloginTransition = await resolveSubmissionWithConflictSync(
-    { ok: false, httpStatus: 409, error: '登录会话状态冲突' },
+
+  // ① Same window waiting for startAccountLogin first screen must NOT display "另一窗口"
+  const startingMode = resolveWizardDisplay(null, redactedSse, {
+    isStartingLocal: true,
+    startingAuthMethod: 'oauth-personal',
+  })
+  assert.equal(startingMode.kind, 'starting_local')
+  if (startingMode.kind === 'starting_local') {
+    assert.equal(startingMode.reason, 'starting')
+    assert.equal(startingMode.authMethod, 'oauth-personal')
+  }
+
+  // Rehydrating an owned loginId after tab/modal remount also must NOT display "另一窗口"
+  const rehydratingMode = resolveWizardDisplay(null, redactedSse, {
+    rehydratingLoginId: 'owned-cap-1',
+  })
+  assert.equal(rehydratingMode.kind, 'starting_local')
+  if (rehydratingMode.kind === 'starting_local') {
+    assert.equal(rehydratingMode.reason, 'rehydrating')
+  }
+
+  // SSR render of AccountsPanel while module volatile store has inFlightStart or ownedLoginId
+  // shows same-window loading/rehydrating card and NEVER "另一窗口正在进行"
+  try {
+    windowLoginOwnerStore.reset()
+    windowLoginOwnerStore.beginStart('oauth-personal', '__new_personal__')
+    const startingHtml = renderToStaticMarkup(
+      React.createElement(AccountsPanel, {
+        accounts: [],
+        activeLogin: redactedSse,
+        applyStatus: () => {},
+      }),
+    )
+    assert.match(startingHtml, /正在本窗口准备 Google 授权登录/)
+    assert.match(startingHtml, />取消启动<\/button>/)
+    assert.doesNotMatch(startingHtml, /另一窗口正在进行/)
+
+    windowLoginOwnerStore.finishStart(windowLoginOwnerStore.getStartSeq(), 'owned-remount-1')
+    const rehydrateHtml = renderToStaticMarkup(
+      React.createElement(AccountsPanel, {
+        accounts: [],
+        activeLogin: redactedSse,
+        applyStatus: () => {},
+      }),
+    )
+    assert.match(rehydrateHtml, /正在恢复当前窗口登录/)
+    assert.match(rehydrateHtml, />取消登录<\/button>/)
+    assert.doesNotMatch(rehydrateHtml, /另一窗口正在进行/)
+  } finally {
+    windowLoginOwnerStore.reset()
+  }
+
+  // ② Volatile owner store keeps ONLY loginId/seq (no authUrl/code/terminal cached) and handles late start after unmount
+  const store = createVolatileLoginOwnerStore()
+  const { seq: seq1 } = store.beginStart('oauth-personal', '__new_personal__')
+  assert.equal(store.getOwnedLoginId(), null)
+  assert.equal(store.getInFlightStart()?.seq, seq1)
+
+  // Component unmounts while start is in flight, then start finishes with loginId -> ownership recorded & subscribers notified
+  let notified = 0
+  const unsub = store.subscribe(() => {
+    notified += 1
+  })
+  const lateAccept = store.finishStart(seq1, 'late-arrived-login-1')
+  assert.equal(lateAccept.accepted, true)
+  assert.equal(store.getOwnedLoginId(), 'late-arrived-login-1')
+  assert.equal(store.getInFlightStart(), null)
+  assert.equal(notified, 1)
+  // Verify snapshot shape contains ONLY ownedLoginId / inFlightStart / startSeq (never authUrl/code/terminal)
+  assert.deepEqual(Object.keys(store.getSnapshot()).sort(), ['inFlightStart', 'ownedLoginId', 'startSeq'])
+  unsub()
+
+  // Rehydrating via resolveRehydratedLoginResponse reloads private terminal/authUrl state cleanly
+  const hydratedActive = resolveRehydratedLoginResponse(
+    'late-arrived-login-1',
     {
-      requestLoginId: 'relogin-409',
-      requestStepVersion: 0,
-      getCurrentLocalLogin: () => existingRelogin,
-      getActiveLoginId: () => 'relogin-409',
-      getCancelledLoginIds: () => new Set<string>(),
-      getCurrentAccounts: () => [verifiedAccount],
-      prevAccountsCount: 1,
-      fallbackError: '授权码验证失败',
-      fetchLatestState: async () => ({ ok: false, httpStatus: 404, notFound: true }),
+      ok: true,
+      httpStatus: 200,
+      login: makeLogin({
+        loginId: 'late-arrived-login-1',
+        state: 'starting',
+        stepVersion: 1,
+        authUrl: undefined,
+      }),
+    },
+    [],
+    {
+      activeLoginId: store.getOwnedLoginId(),
+      cancelledLoginIds: store.getCancelledLoginIds(),
+      requestLoginId: 'late-arrived-login-1',
     },
   )
-  assert.equal(reloginTransition.completed, false)
-  assert.equal(reloginTransition.nextLocalLogin, null)
-  assert.equal(reloginTransition.bannerMessage, SESSION_ENDED_HINT)
+  assert.equal(hydratedActive.ignored, undefined)
+  assert.equal(hydratedActive.clearOwnership, false)
+  assert.equal(hydratedActive.nextLocalLogin?.loginId, 'late-arrived-login-1')
+  assert.equal(hydratedActive.nextLocalLogin?.state, 'starting')
+
+  // Rehydration 404 clears ownership without inferring enterprise success
+  const hydrated404 = resolveRehydratedLoginResponse(
+    'late-arrived-login-1',
+    { ok: false, httpStatus: 404, notFound: true, error: '登录会话不存在' },
+    [makeBusinessAccount({ id: 'pending-biz-1' })],
+    {
+      activeLoginId: 'late-arrived-login-1',
+      cancelledLoginIds: new Set<string>(),
+      requestLoginId: 'late-arrived-login-1',
+    },
+  )
+  assert.equal(hydrated404.completed, false)
+  assert.equal(hydrated404.clearOwnership, true)
+  assert.equal(hydrated404.bannerMessage, SESSION_ENDED_HINT)
+
+  // Rehydration transient network error keeps ownership and surfaces retryableError (never flips to other_window)
+  const hydratedNetErr = resolveRehydratedLoginResponse(
+    'late-arrived-login-1',
+    { ok: false, error: '网络超时' },
+    [],
+    {
+      activeLoginId: 'late-arrived-login-1',
+      cancelledLoginIds: new Set<string>(),
+      requestLoginId: 'late-arrived-login-1',
+    },
+  )
+  assert.equal(hydratedNetErr.clearOwnership, false)
+  assert.equal(hydratedNetErr.retryableError, '网络超时')
+
+  // Stale start cancelled/invalidated before returning loginId returns staleLoginIdToCancel for backend PTY cleanup
+  const { seq: seq2 } = store.beginStart('oauth-personal', '__new_personal__')
+  const { cancelledOwnedLoginId } = store.invalidateAll({ cancelOwned: true })
+  assert.equal(cancelledOwnedLoginId, null)
+  const staleFinish = store.finishStart(seq2, 'orphan-pty-99')
+  assert.equal(staleFinish.accepted, false)
+  assert.equal(staleFinish.staleLoginIdToCancel, 'orphan-pty-99')
+  assert.equal(store.isCancelled('orphan-pty-99'), true)
+  assert.equal(store.getOwnedLoginId(), null)
 })
 
-test('late responses never overwrite a higher stepVersion or resurrect a cancelled/switched wizard', async () => {
-  const loginId = 'biz-race-session'
-  const newerStep = makeLogin({
+test('private SSE sync controller performs bounded catch-up refetch on concurrent SSE bursts and drops stale/cancelled responses', async () => {
+  const loginId = 'sync-burst-1'
+  let local: LoginSessionSnapshot | null = makeLogin({
     loginId,
-    state: 'awaiting_self_assign',
-    stepVersion: 3,
-    selfAssignPrompt: '确认分配企业许可？',
+    state: 'starting',
+    stepVersion: 1,
+    authUrl: undefined,
   })
-  const staleStep = makeLogin({
-    loginId,
-    state: 'awaiting_subscription',
+  let latestSse: LoginSessionSnapshot | null = makeLogin({
+    loginId: '',
+    state: 'starting',
     stepVersion: 2,
+    authUrl: undefined,
   })
-  const staleTerminal = makeLogin({
-    loginId,
-    state: 'failed',
-    stepVersion: 2,
-    message: '旧步骤失败',
-  })
-
-  // 1. Direct merge rejects lower stepVersion (including terminal) and mismatched/cancelled loginId
-  assert.equal(mergePrivateLoginSnapshot(newerStep, staleStep), newerStep)
-  assert.equal(mergePrivateLoginSnapshot(newerStep, staleTerminal), newerStep)
-  assert.equal(
-    mergePrivateLoginSnapshot(newerStep, makeLogin({ loginId: 'other-session', stepVersion: 9 })),
-    newerStep,
-  )
-  assert.equal(
-    mergePrivateLoginSnapshot(null, makeLogin({ loginId, stepVersion: 4 }), {
-      activeLoginId: null,
-      cancelledLoginIds: new Set([loginId]),
-    }),
-    null,
-  )
-
-  // 2. Late HTTP response after SSE already advanced localLogin to stepVersion 3 is ignored
-  const lateStepResult = await resolveSubmissionWithConflictSync(
-    { ok: true, httpStatus: 200, login: staleStep },
-    {
-      requestLoginId: loginId,
-      requestStepVersion: 1,
-      getCurrentLocalLogin: () => newerStep,
-      getActiveLoginId: () => loginId,
-      getCancelledLoginIds: () => new Set<string>(),
-      getCurrentAccounts: () => [],
-      prevAccountsCount: 0,
-      fallbackError: 'err',
-      fetchLatestState: async () => {
-        throw new Error('should not fetch state for non-409')
-      },
-    },
-  )
-  assert.equal(lateStepResult.ignored, true)
-  assert.equal(lateStepResult.nextLocalLogin, newerStep)
-
-  // 3. Late error without login payload for an older stepVersion is also ignored
-  const lateErrorResult = applyLoginTransition(
-    newerStep,
-    { ok: false, httpStatus: 500, error: '旧请求超时' },
-    [],
-    0,
-    'err',
-    { activeLoginId: loginId, cancelledLoginIds: new Set(), requestLoginId: loginId, requestStepVersion: 1 },
-  )
-  assert.equal(lateErrorResult.ignored, true)
-  assert.equal(lateErrorResult.nextLocalLogin, newerStep)
-
-  // 4. Cancelling during an in-flight 409 state sync NEVER resurrects the cancelled wizard
   let activeLoginId: string | null = loginId
-  let currentLocal: AccountLoginSessionSnapshot | null = makeLogin({ loginId, state: 'awaiting_code', stepVersion: 1 })
   const cancelledIds = new Set<string>()
+  const appliedStatuses: StatusSnapshot[] = []
 
-  const cancelledDuring409 = await resolveSubmissionWithConflictSync(
-    { ok: false, httpStatus: 409, error: '冲突' },
-    {
-      requestLoginId: loginId,
-      requestStepVersion: 1,
-      getCurrentLocalLogin: () => currentLocal,
-      getActiveLoginId: () => activeLoginId,
-      getCancelledLoginIds: () => cancelledIds,
-      getCurrentAccounts: () => [],
-      prevAccountsCount: 0,
-      fallbackError: 'err',
-      fetchLatestState: async () => {
-        // User clicks cancel while state sync request is in flight
-        cancelledIds.add(loginId)
-        activeLoginId = null
-        currentLocal = null
-        return { ok: true, httpStatus: 200, login: newerStep }
-      },
+  const resolvers: Array<() => void> = []
+  const fetchCalls: string[] = []
+  let fetchStep = 0
+  let resolveSecondFetchStarted: (() => void) | null = null
+  const secondFetchStarted = new Promise<void>(resolve => {
+    resolveSecondFetchStarted = resolve
+  })
+
+  const controller = createPrivateLoginSyncController({
+    maxCatchUps: 2,
+    fetchState: async id => {
+      fetchCalls.push(id)
+      fetchStep += 1
+      const currentCall = fetchStep
+      if (currentCall === 2) resolveSecondFetchStarted?.()
+      await new Promise<void>(resolve => {
+        resolvers.push(resolve)
+      })
+      if (currentCall === 1) {
+        // First fetch returns stepVersion 2 while SSE has already advanced to stepVersion 4
+        return {
+          ok: true,
+          httpStatus: 200,
+          login: makeLogin({ loginId: id, state: 'starting', stepVersion: 2, authUrl: undefined }),
+        }
+      }
+      // Catch-up fetch catches up to stepVersion 4 (awaiting_code)
+      return {
+        ok: true,
+        httpStatus: 200,
+        login: makeLogin({
+          loginId: id,
+          state: 'awaiting_code',
+          stepVersion: 4,
+          authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=caught-up',
+        }),
+      }
     },
-  )
-  assert.equal(cancelledDuring409.ignored, true)
-  assert.equal(cancelledDuring409.nextLocalLogin, null)
+    getActiveLoginId: () => activeLoginId,
+    getCancelledLoginIds: () => cancelledIds,
+    getCurrentLocalLogin: () => local,
+    getLatestSseActiveLogin: () => latestSse,
+    getCurrentAccounts: () => [],
+    onStatus: s => appliedStatuses.push(s),
+    onTransition: t => {
+      if (!t.ignored) local = t.nextLocalLogin
+    },
+  })
 
-  // 5. Late response for a previously active session after switching to a brand new session is ignored
-  const newerSession = makeLogin({ loginId: 'biz-session-2', state: 'awaiting_code', stepVersion: 0 })
-  const switchedResult = await resolveSubmissionWithConflictSync(
-    { ok: true, httpStatus: 200, login: makeLogin({ loginId: 'biz-session-1', state: 'awaiting_project', stepVersion: 2 }) },
+  // Start fetch 1 for SSE stepVersion 2
+  const runPromise = controller.trigger({ loginId, prevAccountsCount: 0, prevActiveLogin: local })
+  assert.equal(controller.isSyncing(), true)
+  assert.equal(fetchCalls.length, 1)
+
+  // Two concurrent SSE ticks arrive while fetch 1 is in flight (stepVersion 3, then 4)
+  latestSse = makeLogin({ loginId: '', state: 'starting', stepVersion: 3, authUrl: undefined })
+  void controller.trigger({ loginId, prevAccountsCount: 0, prevActiveLogin: latestSse })
+  latestSse = makeLogin({ loginId: '', state: 'awaiting_code', stepVersion: 4, authUrl: undefined })
+  void controller.trigger({ loginId, prevAccountsCount: 0, prevActiveLogin: latestSse })
+  assert.equal(fetchCalls.length, 1, 'concurrent SSE ticks are coalesced instead of firing parallel GETs')
+
+  // Resolve fetch 1 -> controller automatically triggers bounded catch-up fetch 2
+  resolvers.shift()!()
+  await secondFetchStarted
+  assert.equal(fetchCalls.length, 2, 'controller performs catch-up fetch after concurrent SSE advanced stepVersion')
+  resolvers.shift()!()
+  await runPromise
+
+  assert.equal(local?.state, 'awaiting_code')
+  assert.equal(local?.stepVersion, 4)
+  assert.equal(controller.isSyncing(), false)
+
+  // Bounded cap: even if SSE keeps advancing and fetches stay stale, catch-ups stop at maxCatchUps
+  let staleCount = 0
+  let staleLocal: LoginSessionSnapshot | null = makeLogin({ loginId: 'cap-1', state: 'starting', stepVersion: 1 })
+  let staleSse: LoginSessionSnapshot | null = makeLogin({ loginId: '', state: 'starting', stepVersion: 2 })
+  const boundedCtrl = createPrivateLoginSyncController({
+    maxCatchUps: MAX_PRIVATE_SYNC_CATCHUPS,
+    fetchState: async id => {
+      staleCount += 1
+      // Simulate another SSE arriving during every single fetch
+      staleSse = makeLogin({ loginId: '', state: 'starting', stepVersion: staleCount + 2 })
+      void boundedCtrl.trigger({ loginId: id, prevAccountsCount: 0, prevActiveLogin: staleSse })
+      return {
+        ok: true,
+        httpStatus: 200,
+        login: makeLogin({ loginId: id, state: 'starting', stepVersion: 1 }),
+      }
+    },
+    getActiveLoginId: () => 'cap-1',
+    getCancelledLoginIds: () => new Set<string>(),
+    getCurrentLocalLogin: () => staleLocal,
+    getLatestSseActiveLogin: () => staleSse,
+    getCurrentAccounts: () => [],
+    onTransition: t => {
+      if (!t.ignored) staleLocal = t.nextLocalLogin
+    },
+  })
+  await boundedCtrl.trigger({ loginId: 'cap-1', prevAccountsCount: 0, prevActiveLogin: staleLocal })
+  assert.equal(staleCount, 1 + MAX_PRIVATE_SYNC_CATCHUPS, 'catch-up refetch must be strictly bounded')
+
+  // Cancelled or switched session while in-flight submission resolves must NOT apply stale status or state
+  const pollutedStatuses: StatusSnapshot[] = []
+  const sessionB = makeLogin({ loginId: 'session-B', state: 'starting', stepVersion: 1 })
+  const staleSubmitRes = await resolveSubmissionWithConflictSync(
     {
-      requestLoginId: 'biz-session-1',
+      ok: true,
+      httpStatus: 200,
+      login: makeLogin({ loginId: 'session-A', state: 'exchanging', stepVersion: 2 }),
+      status: makeStatus([makeBusinessAccount({ id: 'old-status-acct' })]),
+    },
+    {
+      requestLoginId: 'session-A',
       requestStepVersion: 1,
-      getCurrentLocalLogin: () => newerSession,
-      getActiveLoginId: () => 'biz-session-2',
-      getCancelledLoginIds: () => new Set<string>(),
+      getCurrentLocalLogin: () => sessionB,
+      getActiveLoginId: () => 'session-B',
+      getCancelledLoginIds: () => new Set(['session-A']),
       getCurrentAccounts: () => [],
       prevAccountsCount: 0,
       fallbackError: 'err',
+      onStatus: s => pollutedStatuses.push(s),
       fetchLatestState: async () => {
         throw new Error('should not fetch')
       },
     },
   )
-  assert.equal(switchedResult.ignored, true)
-  assert.equal(switchedResult.nextLocalLogin, newerSession)
+  assert.equal(staleSubmitRes.ignored, true)
+  assert.equal(staleSubmitRes.nextLocalLogin, sessionB)
+  assert.equal(pollutedStatuses.length, 0, 'cancelled/switched session response must never push stale status into new session')
 })

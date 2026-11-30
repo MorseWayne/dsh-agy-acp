@@ -71,7 +71,8 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
       if (!res.ok) {
         setFeedback(res.error || '环境检查失败，请重试。')
       } else if (res.report?.ok) {
-        setFeedback('环境检查全部通过，可以正常使用。')
+        setFeedback(res.report.items.some(item => item.level === 'warn')
+          ? '检查完成，请查看下方提示。' : '环境检查全部通过，可以正常使用。')
       } else {
         setFeedback('检查完成，请根据下方标记项进行修复。')
       }

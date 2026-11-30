@@ -1,13 +1,9 @@
 // @ts-expect-error runtime React is supplied by the DSH web host
 import React from 'react'
-import { DEFAULT_ACCOUNT_ID, validateGcpProjectId } from '../common/account-validation.ts'
 import type {
-  AccountAuthMethod,
   AccountAuthStatus,
   AccountHealthSnapshot,
-  AccountLoginSessionSnapshot,
   AcpModelOption,
-  GcpLocationOption,
   GeoFenceMode,
   ModelAccountRoutingConfig,
   StatusSnapshot,
@@ -23,18 +19,21 @@ import {
   shouldAutoFetchQuota,
 } from './account-display.ts'
 import {
-  GCP_LOCATION_OPTIONS,
-  applyLoginTransition,
+  createPrivateLoginSyncController,
+  isVerifiedBusinessAccount,
   loginStatePillMeta,
   mergePrivateLoginSnapshot,
-  normalizeGcpLocation,
   resolveLoginStartOutcome,
+  resolveRehydratedLoginResponse,
   resolveSubmissionWithConflictSync,
   resolveWizardDisplay,
   shouldSyncPrivateLoginOnSseChange,
-  type BusinessStartFailureState,
+  windowLoginOwnerStore,
+  type LoginSessionSnapshot,
   type LoginTransitionResult,
-  type ManualLoginFallbackState,
+  type ManualEnterpriseLoginState,
+  type PrivateLoginSyncController,
+  type VolatileLoginOwnerSnapshot,
 } from './enterprise-login-state.ts'
 import {
   cancelAccountLogin,
@@ -44,17 +43,17 @@ import {
   refreshAccountAuth,
   removeManagedAccount,
   selectActiveAccount,
-  startAccountLogin,
+  startPersonalAccountLogin,
   submitAccountLoginCode,
-  submitAccountLoginStep,
   updateManagedAccount,
-  type AccountLoginStepInput,
 } from './panel-actions.ts'
 import { ModelRoutingPanel } from './model-routing-panel.ts'
 import { theme } from './theme.ts'
 
 const h = React.createElement
 const autoQuotaAttempted = new Map<string, { at: number; authStatus?: AccountAuthStatus }>()
+
+export const WINDOWS_ENTERPRISE_NOTICE = '原生 Windows 宿主暂不支持企业号终端登录，无法生成登录命令。建议在 Linux 上运行 DSH；个人网页登录尚未在原生 Windows 完整验证。'
 
 export interface AccountsPanelProps {
   accounts: AccountHealthSnapshot[]
@@ -66,12 +65,13 @@ export interface AccountsPanelProps {
   preferredAccountId?: string | null
   geoFenceMode?: GeoFenceMode
   agyFound?: boolean
-  activeLogin?: AccountLoginSessionSnapshot | null
+  serverPlatform?: string
+  activeLogin?: LoginSessionSnapshot | null
   applyStatus: (next: StatusSnapshot) => void
 }
 
-export interface ManualLoginFallbackPanelProps {
-  manualLogin: ManualLoginFallbackState
+export interface ManualEnterpriseLoginPanelProps {
+  manualLogin: ManualEnterpriseLoginState
   copiedCommand: boolean
   refreshing: boolean
   feedback: string
@@ -80,7 +80,7 @@ export interface ManualLoginFallbackPanelProps {
   onClose: () => void
 }
 
-export function ManualLoginFallbackPanel({
+export function ManualEnterpriseLoginPanel({
   manualLogin,
   copiedCommand,
   refreshing,
@@ -88,13 +88,13 @@ export function ManualLoginFallbackPanel({
   onCopyCommand,
   onRefreshAuth,
   onClose,
-}: ManualLoginFallbackPanelProps): unknown {
+}: ManualEnterpriseLoginPanelProps): unknown {
   return h(
     'div',
     {
       className: 'agy-acp-wizard',
       role: 'region',
-      'aria-label': 'SSH 终端手动登录（企业号兜底）',
+      'aria-label': '企业号终端登录',
     },
     h(
       'div',
@@ -102,13 +102,14 @@ export function ManualLoginFallbackPanel({
       h(
         'div',
         { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-        h('strong', { style: { fontSize: '13.5px' } }, `SSH 终端手动登录 · ${manualLogin.accountLabel}`),
-        h('span', { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info' }, '企业号隔离目录兜底'),
+        h('strong', { style: { fontSize: '13.5px' } }, `企业号终端登录 · ${manualLogin.accountLabel}`),
+        h('span', { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info' }, '独立账号目录'),
       ),
       h(
         'button',
         {
           type: 'button',
+          disabled: refreshing,
           onClick: onClose,
           className: 'agy-acp-btn agy-acp-btn--sm',
         },
@@ -118,7 +119,7 @@ export function ManualLoginFallbackPanel({
     h(
       'p',
       { className: 'agy-acp-caption', style: { margin: '6px 0 8px', color: theme.textSecondary } },
-      '请在服务器终端（SSH）粘贴并运行下方命令完成企业号登录。该命令已隔离到专属目录，不会覆盖本机默认登录状态。',
+      '在运行 DSH 的机器上打开终端，粘贴并运行下方命令，按 agy 提示完成企业号登录。若 DSH 在远端，可通过 SSH 连接。此命令使用独立账号目录，不会覆盖默认登录状态。',
     ),
     h(
       'pre',
@@ -163,82 +164,6 @@ export function ManualLoginFallbackPanel({
           feedback,
         )
       : null,
-  )
-}
-
-export interface BusinessStartFallbackBannerProps {
-  failure: BusinessStartFailureState
-  preparing: boolean
-  agyFound?: boolean
-  onStartManualLogin: () => void
-  onDismiss: () => void
-}
-
-export function BusinessStartFallbackBanner({
-  failure,
-  preparing,
-  agyFound = true,
-  onStartManualLogin,
-  onDismiss,
-}: BusinessStartFallbackBannerProps): unknown {
-  return h(
-    'div',
-    {
-      className: 'agy-acp-wizard-fallback agy-acp-wizard-fallback--highlight',
-      role: 'alert',
-      'aria-label': '企业号登录启动失败兜底提示',
-      style: { marginTop: 0, marginBottom: '10px' },
-    },
-    h(
-      'div',
-      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' } },
-      h(
-        'div',
-        { style: { flex: '1 1 240px', minWidth: 0 } },
-        h(
-          'div',
-          { style: { fontSize: '13px', fontWeight: 600, color: theme.textPrimary } },
-          failure.accountLabel
-            ? `企业号「${failure.accountLabel}」页面引导启动失败`
-            : '企业号页面引导启动失败',
-        ),
-        h(
-          'div',
-          { className: 'agy-acp-caption', style: { marginTop: '3px', color: theme.stateWarn, fontWeight: 500 } },
-          failure.message,
-        ),
-        h(
-          'div',
-          { className: 'agy-acp-caption', style: { marginTop: '3px' } },
-          '无需依赖网页 PTY 引导，可直接生成隔离目录命令在 SSH 终端完成登录，再一键刷新接管。',
-        ),
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          onClick: onDismiss,
-          'aria-label': '关闭企业号失败提示',
-          className: 'agy-acp-btn agy-acp-btn--sm',
-          style: { padding: '1px 7px', fontSize: '12px' },
-        },
-        '×',
-      ),
-    ),
-    h(
-      'div',
-      { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '8px' } },
-      h(
-        'button',
-        {
-          type: 'button',
-          disabled: preparing || !agyFound,
-          onClick: onStartManualLogin,
-          className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
-        },
-        preparing ? '正在生成终端命令…' : '改用 SSH 终端手动登录（兜底）',
-      ),
-    ),
   )
 }
 
@@ -294,9 +219,14 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   preferredAccountId,
   geoFenceMode,
   agyFound = true,
-  activeLogin,
+  activeLogin: reportedLogin,
+  serverPlatform,
   applyStatus,
 }: AccountsPanelProps): unknown {
+  // A stale enterprise SSE snapshot from an older host must not resurrect the web wizard.
+  const activeLogin = reportedLogin?.authMethod === 'oauth-business' ? null : reportedLogin
+  const enterpriseUnavailable = serverPlatform === 'win32'
+  const manualBusy = React.useRef(false)
   const [checkingAll, setCheckingAll] = React.useState(false)
   const [switchingId, setSwitchingId] = React.useState('')
   const [batchMsg, setBatchMsg] = React.useState('')
@@ -367,88 +297,188 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   const [savingEdit, setSavingEdit] = React.useState(false)
   const [editError, setEditError] = React.useState('')
 
-  // Direct OAuth login wizard state (personal & enterprise multi-step)
-  const [localLogin, setLocalLogin] = React.useState(null as AccountLoginSessionSnapshot | null)
-  const [startingTarget, setStartingTarget] = React.useState('') // '__new_personal__' | '__new_business__' | accountId | ''
+  // Direct OAuth login wizard state (personal accounts only)
+  const [ownerSnap, setOwnerSnap] = React.useState(
+    () => windowLoginOwnerStore.getSnapshot() as VolatileLoginOwnerSnapshot,
+  )
+  const [localLogin, setLocalLogin] = React.useState(null as LoginSessionSnapshot | null)
+  const [startingTarget, setStartingTarget] = React.useState('') // '__new_personal__' | accountId | ''
+  const [rehydrateError, setRehydrateError] = React.useState('')
   const [authCodeInput, setAuthCodeInput] = React.useState('')
   const [submittingCode, setSubmittingCode] = React.useState(false)
-  const [submittingStep, setSubmittingStep] = React.useState('')
-  const [gcpProjectInput, setGcpProjectInput] = React.useState(activeLogin?.gcpProjectId ?? '')
-  const [gcpLocationInput, setGcpLocationInput] = React.useState(
-    normalizeGcpLocation(activeLogin?.gcpLocation) as GcpLocationOption,
-  )
   const [loginFeedback, setLoginFeedback] = React.useState('')
   const [popupNotice, setPopupNotice] = React.useState('')
   const [copiedUrl, setCopiedUrl] = React.useState(false)
   const [showNewProxyBox, setShowNewProxyBox] = React.useState(false)
   const [newAccountProxy, setNewAccountProxy] = React.useState('')
 
-  // Manual SSH terminal fallback panel state (enterprise)
-  const [manualLogin, setManualLogin] = React.useState(null as ManualLoginFallbackState | null)
-  const [businessStartFailure, setBusinessStartFailure] = React.useState(null as BusinessStartFailureState | null)
+  // Enterprise authentication runs in a real terminal, independently of personal OAuth.
+  const [manualLogin, setManualLogin] = React.useState(null as ManualEnterpriseLoginState | null)
   const [preparingManualTarget, setPreparingManualTarget] = React.useState('')
   const [copiedManualCmd, setCopiedManualCmd] = React.useState(false)
   const [refreshingManualAuth, setRefreshingManualAuth] = React.useState(false)
   const [manualFeedback, setManualFeedback] = React.useState('')
 
-  const wizardDisplay = resolveWizardDisplay(localLogin, activeLogin)
+  const effectiveStartingTarget = startingTarget || ownerSnap.inFlightStart?.targetKey || ''
+  const isStartingLocal = Boolean(effectiveStartingTarget)
+  const rehydratingLoginId = !localLogin && ownerSnap.ownedLoginId ? ownerSnap.ownedLoginId : null
+  const wizardDisplay = resolveWizardDisplay(localLogin, activeLogin, {
+    isStartingLocal,
+    startingAuthMethod: ownerSnap.inFlightStart?.authMethod,
+    rehydratingLoginId,
+  })
   const wizardLogin = wizardDisplay.kind === 'interactive' ? wizardDisplay.login : null
 
   const accountsRef: { current: AccountHealthSnapshot[] } = React.useRef(accounts)
   accountsRef.current = accounts
-  const localLoginRef: { current: AccountLoginSessionSnapshot | null } = React.useRef(localLogin)
-  const activeLoginIdRef: { current: string | null } = React.useRef(
-    localLogin?.loginId || (activeLogin?.loginId ? activeLogin.loginId : null),
-  )
-  const prevActiveLoginRef: { current: AccountLoginSessionSnapshot | null } = React.useRef(activeLogin ?? null)
+  const latestActiveLoginRef: { current: LoginSessionSnapshot | null } = React.useRef(activeLogin ?? null)
+  latestActiveLoginRef.current = activeLogin ?? null
+  const localLoginRef: { current: LoginSessionSnapshot | null } = React.useRef(localLogin)
+  const prevActiveLoginRef: { current: LoginSessionSnapshot | null } = React.useRef(activeLogin ?? null)
   const prevAccountsCountRef: { current: number } = React.useRef(accounts.length)
-  const cancelledLoginIdsRef: { current: Set<string> } = React.useRef(new Set<string>())
-  const handledSubmitLoginIdRef: { current: string } = React.useRef('')
-  const startRequestSeqRef: { current: number } = React.useRef(0)
-  const syncingPrivateRef: { current: boolean } = React.useRef(false)
+  const codeSubmitSeqRef: { current: number } = React.useRef(0)
+  const rehydratingInFlightIdRef: { current: string } = React.useRef('')
+  const applyStatusRef: { current: (next: StatusSnapshot) => void } = React.useRef(applyStatus)
+  applyStatusRef.current = applyStatus
 
-  const commitLocalLogin = React.useCallback((next: AccountLoginSessionSnapshot | null): void => {
+  React.useEffect(() => {
+    setOwnerSnap(windowLoginOwnerStore.getSnapshot())
+    return windowLoginOwnerStore.subscribe(() => {
+      if (!mountedRef.current) return
+      setOwnerSnap(windowLoginOwnerStore.getSnapshot())
+    })
+  }, [])
+
+  const commitLocalLogin = React.useCallback((next: LoginSessionSnapshot | null): void => {
     localLoginRef.current = next
-    activeLoginIdRef.current = next?.loginId ? next.loginId : null
+    if (next?.loginId) {
+      windowLoginOwnerStore.setOwnedLoginId(next.loginId)
+    }
     setLocalLogin(next)
   }, [])
 
-  const syncProjectInputsFromLogin = (login: AccountLoginSessionSnapshot | null): void => {
-    if (!login) return
-    if (login.gcpProjectId) setGcpProjectInput(login.gcpProjectId)
-    if (login.gcpLocation) setGcpLocationInput(normalizeGcpLocation(login.gcpLocation))
-  }
+  const privateSyncControllerRef: { current: PrivateLoginSyncController | null } = React.useRef(null)
 
-  const resetWizardUiAfterDone = (): void => {
-    commitLocalLogin(null)
+  const resetWizardUiAfterDone = React.useCallback((opts?: { clearOwnerId?: string | true }): void => {
+    const prevId = localLoginRef.current?.loginId
+    codeSubmitSeqRef.current += 1
+    privateSyncControllerRef.current?.reset()
+    localLoginRef.current = null
+    setLocalLogin(null)
+    if (opts?.clearOwnerId === true) {
+      windowLoginOwnerStore.clearOwnedLoginId()
+    } else if (typeof opts?.clearOwnerId === 'string') {
+      windowLoginOwnerStore.clearOwnedLoginId(opts.clearOwnerId)
+    } else if (prevId) {
+      windowLoginOwnerStore.clearOwnedLoginId(prevId)
+    }
+    setSubmittingCode(false)
+    setRehydrateError('')
     setAuthCodeInput('')
     setLoginFeedback('')
     setPopupNotice('')
     setShowNewProxyBox(false)
     setNewAccountProxy('')
-    setGcpProjectInput('')
-    setGcpLocationInput('global')
+  }, [])
+
+  const applyTransitionResult = React.useCallback(
+    (transition: LoginTransitionResult, opts?: { clearPopupNotice?: boolean }): void => {
+      if (transition.ignored) return
+      if (transition.handledLoginId) windowLoginOwnerStore.markHandled(transition.handledLoginId)
+      if (transition.completed || transition.nextLocalLogin === null) {
+        resetWizardUiAfterDone({ clearOwnerId: transition.handledLoginId || true })
+        if (transition.bannerMessage) setBatchMsg(transition.bannerMessage)
+        return
+      }
+      setRehydrateError('')
+      commitLocalLogin(transition.nextLocalLogin)
+      if (transition.clearCodeInput) setAuthCodeInput('')
+      if (opts?.clearPopupNotice) setPopupNotice('')
+      if (transition.feedbackMessage !== undefined) setLoginFeedback(transition.feedbackMessage)
+    },
+    [commitLocalLogin, resetWizardUiAfterDone],
+  )
+
+  const applyTransitionRef: {
+    current: (transition: LoginTransitionResult, opts?: { clearPopupNotice?: boolean }) => void
+  } = React.useRef(applyTransitionResult)
+  applyTransitionRef.current = applyTransitionResult
+
+  if (!privateSyncControllerRef.current) {
+    privateSyncControllerRef.current = createPrivateLoginSyncController({
+      fetchState: id => fetchAccountLoginState(id),
+      getActiveLoginId: () => windowLoginOwnerStore.getOwnedLoginId(),
+      getCancelledLoginIds: () => windowLoginOwnerStore.getCancelledLoginIds(),
+      getCurrentLocalLogin: () => localLoginRef.current,
+      getLatestSseActiveLogin: () => latestActiveLoginRef.current,
+      getCurrentAccounts: () => accountsRef.current,
+      isMounted: () => mountedRef.current,
+      onStatus: status => {
+        if (mountedRef.current) applyStatusRef.current(status)
+      },
+      onTransition: transition => {
+        if (mountedRef.current) applyTransitionRef.current(transition)
+      },
+    })
   }
 
-  const applyTransitionResult = (
-    transition: LoginTransitionResult,
-    opts?: { clearPopupNotice?: boolean },
-  ): void => {
-    if (transition.ignored) return
-    if (transition.handledLoginId) handledSubmitLoginIdRef.current = transition.handledLoginId
-    if (transition.completed || transition.nextLocalLogin === null) {
-      resetWizardUiAfterDone()
-      if (transition.bannerMessage) setBatchMsg(transition.bannerMessage)
-      return
-    }
-    commitLocalLogin(transition.nextLocalLogin)
-    syncProjectInputsFromLogin(transition.nextLocalLogin)
-    if (transition.clearCodeInput) setAuthCodeInput('')
-    if (opts?.clearPopupNotice) setPopupNotice('')
-    if (transition.feedbackMessage !== undefined) setLoginFeedback(transition.feedbackMessage)
-  }
+  const triggerRehydrateOwnedLogin = React.useCallback(
+    async (loginId: string, opts?: { force?: boolean }): Promise<void> => {
+      const cleanId = loginId.trim()
+      if (!cleanId) return
+      if (!opts?.force && rehydratingInFlightIdRef.current === cleanId) return
+      if (windowLoginOwnerStore.isCancelled(cleanId) || windowLoginOwnerStore.getOwnedLoginId() !== cleanId) return
+      rehydratingInFlightIdRef.current = cleanId
+      setRehydrateError('')
+      try {
+        const res = await fetchAccountLoginState(cleanId)
+        if (!mountedRef.current) return
+        const stillOwned =
+          windowLoginOwnerStore.getOwnedLoginId() === cleanId &&
+          !windowLoginOwnerStore.isCancelled(cleanId)
+        if (!stillOwned) return
+        if (res.status) applyStatusRef.current(res.status)
+        const hydrated = resolveRehydratedLoginResponse(cleanId, res, accountsRef.current, {
+          activeLoginId: windowLoginOwnerStore.getOwnedLoginId(),
+          cancelledLoginIds: windowLoginOwnerStore.getCancelledLoginIds(),
+          requestLoginId: cleanId,
+        })
+        if (hydrated.ignored) return
+        if (hydrated.clearOwnership) {
+          if (hydrated.handledLoginId) windowLoginOwnerStore.markHandled(hydrated.handledLoginId)
+          resetWizardUiAfterDone({ clearOwnerId: cleanId })
+          if (hydrated.bannerMessage) setBatchMsg(hydrated.bannerMessage)
+          return
+        }
+        if (hydrated.nextLocalLogin) {
+          setRehydrateError('')
+          commitLocalLogin(hydrated.nextLocalLogin)
+          if (hydrated.feedbackMessage) setLoginFeedback(hydrated.feedbackMessage)
+          return
+        }
+        if (hydrated.retryableError) {
+          setRehydrateError(hydrated.retryableError)
+        }
+      } finally {
+        if (rehydratingInFlightIdRef.current === cleanId) {
+          rehydratingInFlightIdRef.current = ''
+        }
+      }
+    },
+    [commitLocalLogin, resetWizardUiAfterDone],
+  )
 
-  // Synchronize redacted SSE `activeLogin` updates WITHOUT ever overwriting `localLogin`'s private fields.
+  // Rehydrate window-owned loginId after tab/modal unmount & remount (or after a late startPersonalAccountLogin finishes).
+  React.useEffect(() => {
+    const ownedId = ownerSnap.ownedLoginId
+    if (!ownedId) return
+    if (localLoginRef.current && localLoginRef.current.loginId === ownedId) return
+    if (windowLoginOwnerStore.isCancelled(ownedId)) return
+    void triggerRehydrateOwnedLogin(ownedId)
+  }, [ownerSnap.ownedLoginId, triggerRehydrateOwnedLogin])
+
+  // Synchronize redacted SSE `activeLogin` updates WITHOUT ever overwriting `localLogin`'s private fields,
+  // using bounded catch-up refetch when concurrent SSE ticks arrive while a private fetch is in flight.
   React.useEffect(() => {
     const prev = prevActiveLoginRef.current
     const prevCount = prevAccountsCountRef.current
@@ -459,39 +489,30 @@ export const AccountsPanel = React.memo(function AccountsPanel({
 
     if (currentLocal && currentLocal.loginId) {
       if (
-        cancelledLoginIdsRef.current.has(currentLocal.loginId) ||
-        activeLoginIdRef.current !== currentLocal.loginId ||
-        handledSubmitLoginIdRef.current === currentLocal.loginId
+        windowLoginOwnerStore.isCancelled(currentLocal.loginId) ||
+        windowLoginOwnerStore.getOwnedLoginId() !== currentLocal.loginId ||
+        windowLoginOwnerStore.isHandled(currentLocal.loginId)
       ) {
         return
       }
       if (!shouldSyncPrivateLoginOnSseChange(currentLocal, prev, activeLogin)) {
         return
       }
-      if (syncingPrivateRef.current) return
-      syncingPrivateRef.current = true
-      const loginId = currentLocal.loginId
-      void fetchAccountLoginState(loginId)
-        .then(res => {
-          if (!mountedRef.current) return
-          if (res.status) applyStatus(res.status)
-          const transition = applyLoginTransition(
-            localLoginRef.current,
-            res,
-            accountsRef.current,
-            prevCount,
-            '未能同步最新登录状态，请稍后重试。',
-            {
-              activeLoginId: activeLoginIdRef.current,
-              cancelledLoginIds: cancelledLoginIdsRef.current,
-              requestLoginId: loginId,
-            },
-          )
-          applyTransitionResult(transition)
-        })
-        .finally(() => {
-          syncingPrivateRef.current = false
-        })
+      void privateSyncControllerRef.current?.trigger({
+        loginId: currentLocal.loginId,
+        prevAccountsCount: prevCount,
+        prevActiveLogin: prev,
+      })
+      return
+    }
+
+    // If this window owns a loginId that is still rehydrating (or failed a transient sync), do not treat
+    // redacted SSE snapshots as another window; retry rehydration if a transient error occurred.
+    const ownedId = windowLoginOwnerStore.getOwnedLoginId()
+    if (ownedId && !windowLoginOwnerStore.isCancelled(ownedId)) {
+      if (rehydrateError) {
+        void triggerRehydrateOwnedLogin(ownedId)
+      }
       return
     }
 
@@ -500,44 +521,36 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       if (activeLogin.state === 'succeeded') {
         resetWizardUiAfterDone()
         const target = accounts.find(a => a.id === activeLogin.accountId)
-        setBatchMsg(
-          formatAccountAuthOutcome(target, activeLogin.accountLabel, {
-            isNewAccount: activeLogin.isNewAccount,
-            authMethod: activeLogin.authMethod,
-          }),
-        )
-      } else if (activeLogin.loginId && !cancelledLoginIdsRef.current.has(activeLogin.loginId)) {
+        setBatchMsg(formatAccountAuthOutcome(target, activeLogin.accountLabel, { isNewAccount: activeLogin.isNewAccount }))
+      } else if (activeLogin.loginId && !windowLoginOwnerStore.isCancelled(activeLogin.loginId)) {
         const merged = mergePrivateLoginSnapshot(localLoginRef.current, activeLogin, {
           activeLoginId: activeLogin.loginId,
-          cancelledLoginIds: cancelledLoginIdsRef.current,
+          cancelledLoginIds: windowLoginOwnerStore.getCancelledLoginIds(),
         })
         commitLocalLogin(merged)
-        syncProjectInputsFromLogin(merged)
       }
       return
     }
 
     if (prev && prev.state === 'succeeded') {
       const target = accounts.find(a => a.id === prev.accountId)
-      setBatchMsg(
-        formatAccountAuthOutcome(target, prev.accountLabel, {
-          isNewAccount: prev.isNewAccount,
-          authMethod: prev.authMethod,
-        }),
-      )
+      setBatchMsg(formatAccountAuthOutcome(target, prev.accountLabel, { isNewAccount: prev.isNewAccount }))
     }
-  }, [activeLogin, accounts, applyStatus, commitLocalLogin])
+  }, [
+    activeLogin,
+    accounts,
+    commitLocalLogin,
+    rehydrateError,
+    resetWizardUiAfterDone,
+    triggerRehydrateOwnedLogin,
+  ])
 
   const enabledAccounts = accounts.filter(a => a.enabled)
   const enabledCount = enabledAccounts.length
-  const hasMultipleAccounts = accounts.length > 1
   const activeAccount =
     accounts.find(a => a.isEffectiveActive) ??
     (preferredAccountId ? accounts.find(a => a.id === preferredAccountId && a.enabled) : undefined) ??
     (enabledAccounts.length === 1 ? enabledAccounts[0] : undefined)
-  const collapsedDefault =
-    accounts.length > 1 ? (accounts.find(a => a.id === DEFAULT_ACCOUNT_ID && !a.enabled) ?? null) : null
-  const visibleAccounts = collapsedDefault ? accounts.filter(a => a.id !== DEFAULT_ACCOUNT_ID) : accounts
 
   const openEditForm = (account: AccountHealthSnapshot): void => {
     setEditingAccount(account)
@@ -555,48 +568,57 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   const launchOAuthFlow = async (opts: {
     accountId?: string
     proxyUrl?: string
-    authMethod?: AccountAuthMethod
   }): Promise<void> => {
-    if (startingTarget || !agyFound) return
-    const authMethod: AccountAuthMethod = opts.authMethod ?? 'oauth-personal'
-    const targetKey =
-      opts.accountId || (authMethod === 'oauth-business' ? '__new_business__' : '__new_personal__')
-    const reqSeq = ++startRequestSeqRef.current
-    const existingAccount = opts.accountId ? accountsRef.current.find(a => a.id === opts.accountId) : undefined
+    if (effectiveStartingTarget || windowLoginOwnerStore.getInFlightStart() || !agyFound) return
+    const authMethod = 'oauth-personal'
+    const targetKey = opts.accountId || '__new_personal__'
+    const prevLocalState = localLoginRef.current?.state
+    const { seq: reqSeq, previousOwnedLoginId } = windowLoginOwnerStore.beginStart(authMethod, targetKey)
+    codeSubmitSeqRef.current += 1
+    privateSyncControllerRef.current?.reset()
+    localLoginRef.current = null
+    setLocalLogin(null)
+    if (
+      previousOwnedLoginId &&
+      prevLocalState !== 'failed' &&
+      prevLocalState !== 'cancelled' &&
+      prevLocalState !== 'verifying'
+    ) {
+      void cancelAccountLogin(previousOwnedLoginId)
+    }
+    setSubmittingCode(false)
+    setRehydrateError('')
     setStartingTarget(targetKey)
     setLoginFeedback('')
     setPopupNotice('')
     setAuthCodeInput('')
     setBatchMsg('')
-    setBusinessStartFailure(null)
-    setGcpProjectInput('')
-    setGcpLocationInput('global')
 
-    // Open a blank tab synchronously inside the click gesture so browsers do not block the OAuth popup.
     const popup = openOAuthPopupShell()
 
     try {
-      const res = await startAccountLogin({
+      const res = await startPersonalAccountLogin({
         accountId: opts.accountId,
         proxyUrl: opts.proxyUrl,
-        authMethod,
       })
+      const finish = windowLoginOwnerStore.finishStart(reqSeq, res.login?.loginId)
+      if (!finish.accepted) {
+        closeOAuthPopup(popup)
+        if (finish.staleLoginIdToCancel) {
+          void cancelAccountLogin(finish.staleLoginIdToCancel)
+        }
+        return
+      }
       if (!mountedRef.current) {
         closeOAuthPopup(popup)
         return
       }
       if (res.status) applyStatus(res.status)
       const outcome = resolveLoginStartOutcome(
-        {
-          authMethod,
-          accountId: opts.accountId,
-          accountLabel: existingAccount?.label,
-          proxyUrl: opts.proxyUrl,
-        },
         res,
         {
-          isStaleRequest: startRequestSeqRef.current !== reqSeq,
-          cancelledLoginIds: cancelledLoginIdsRef.current,
+          isStaleRequest: !windowLoginOwnerStore.isCurrentStart(reqSeq),
+          cancelledLoginIds: windowLoginOwnerStore.getCancelledLoginIds(),
         },
       )
       if (!outcome.accepted) {
@@ -605,16 +627,11 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       }
       if (outcome.nextLocalLogin) {
         commitLocalLogin(outcome.nextLocalLogin)
-        syncProjectInputsFromLogin(outcome.nextLocalLogin)
       }
       if (outcome.openAuthUrl) {
         const navigated = navigateOAuthPopup(popup, outcome.openAuthUrl)
         if (navigated) {
-          setPopupNotice(
-            authMethod === 'oauth-business'
-              ? '已在新标签页打开 Google 企业号授权页面，完成授权后把授权码贴回下方，再继续选择订阅或填写 GCP 项目。'
-              : '已在新标签页打开 Google 授权页面，完成授权后把授权码贴回下方即可。',
-          )
+          setPopupNotice('已在新标签页打开 Google 授权页面，完成授权后把授权码贴回下方即可。')
         } else {
           closeOAuthPopup(popup)
           setPopupNotice('浏览器拦截了自动弹出窗口，请点击下方「打开 Google 登录页 ↗」继续。')
@@ -622,72 +639,50 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       } else {
         closeOAuthPopup(popup)
         if (outcome.loginFeedback) setLoginFeedback(outcome.loginFeedback)
-        if (outcome.businessStartFailure) {
-          setBusinessStartFailure(outcome.businessStartFailure)
-        } else if (outcome.batchMessage) {
+        if (outcome.batchMessage) {
           setBatchMsg(outcome.batchMessage)
         }
       }
     } catch {
+      const finish = windowLoginOwnerStore.finishStart(reqSeq, null)
       closeOAuthPopup(popup)
-      if (!mountedRef.current || startRequestSeqRef.current !== reqSeq) return
-      if (authMethod === 'oauth-business') {
-        setBusinessStartFailure({
-          message: '启动企业号 Google 登录失败，可改用下方 SSH 终端手动登录（兜底）。',
-          accountId: opts.accountId,
-          accountLabel: existingAccount?.label,
-          proxyUrl: opts.proxyUrl,
-        })
-      } else {
-        setBatchMsg('启动 Google 登录失败，请稍后重试。')
-      }
+      if (!mountedRef.current || !finish.accepted) return
+      setBatchMsg('启动 Google 登录失败，请稍后重试。')
     } finally {
-      if (mountedRef.current) setStartingTarget('')
+      if (mountedRef.current && windowLoginOwnerStore.isCurrentStart(reqSeq)) {
+        setStartingTarget('')
+      }
     }
   }
 
-  const handlePrepareManualLogin = async (opts: {
-    accountId?: string
-    accountLabel?: string
-    proxyUrl?: string
-    gcpProjectId?: string
-    gcpLocation?: GcpLocationOption
-  }): Promise<void> => {
-    if (preparingManualTarget || !agyFound) return
-    const targetKey = opts.accountId || '__manual_new__'
-    setPreparingManualTarget(targetKey)
+  const handlePrepareManualLogin = async (target?: AccountHealthSnapshot): Promise<void> => {
+    if (manualBusy.current || !agyFound || enterpriseUnavailable) return
+    if (manualLogin && !target) return
+    // Only the host knows which unfinished staging directory belongs to a repeated add.
+    manualBusy.current = true
+    setPreparingManualTarget(target?.id || '__manual_new__')
+    setBatchMsg('')
     setManualFeedback('')
     setCopiedManualCmd(false)
     try {
-      const projectTrimmed = opts.gcpProjectId?.trim()
-      const projectChecked = projectTrimmed ? validateGcpProjectId(projectTrimmed) : null
-      const res = await prepareManualEnterpriseLogin({
-        accountId: opts.accountId,
-        proxyUrl: opts.proxyUrl,
-        ...(projectChecked?.ok ? { gcpProjectId: projectChecked.value, gcpLocation: opts.gcpLocation ?? 'global' } : {}),
-      })
+      const res = await prepareManualEnterpriseLogin({ accountId: target?.id })
       if (!mountedRef.current) return
       if (res.status) applyStatus(res.status)
       if (res.ok && res.accountId && res.manualCommand) {
         const matched = (res.status?.accounts ?? accountsRef.current).find(a => a.id === res.accountId)
-        setBusinessStartFailure(null)
-        setManualLogin({
-          accountId: res.accountId,
-          accountLabel: matched?.label || opts.accountLabel || res.accountId,
-          manualCommand: res.manualCommand,
-        })
+        setManualLogin({ accountId: res.accountId, accountLabel: matched?.label || target?.label || res.accountId, manualCommand: res.manualCommand })
       } else {
-        const msg = res.error || '无法生成终端手动登录命令，请稍后重试。'
-        if (wizardLogin) setLoginFeedback(msg)
-        else setBatchMsg(msg)
+        setBatchMsg(res.error || '无法生成终端登录命令，请重试。')
       }
     } finally {
+      manualBusy.current = false
       if (mountedRef.current) setPreparingManualTarget('')
     }
   }
 
   const handleRefreshManualAuth = async (targetAccountId: string, fallbackLabel: string): Promise<void> => {
-    if (refreshingManualAuth) return
+    if (manualBusy.current) return
+    manualBusy.current = true
     setRefreshingManualAuth(true)
     setManualFeedback('')
     try {
@@ -703,19 +698,17 @@ export const AccountsPanel = React.memo(function AccountsPanel({
         authMethod: 'oauth-business',
         isRefresh: true,
       })
-      setBatchMsg(outcomeMsg)
-      if (!updated || updated.authStatus === 'logged_in') {
+      if (isVerifiedBusinessAccount(updated)) {
+        setBatchMsg(outcomeMsg)
         setManualLogin(null)
         setManualFeedback('')
-        setBusinessStartFailure(null)
-        if (localLoginRef.current && localLoginRef.current.accountId === targetAccountId) {
-          cancelledLoginIdsRef.current.add(localLoginRef.current.loginId)
-          resetWizardUiAfterDone()
-        }
+      } else if (updated?.authVerification === 'local_only') {
+        setManualFeedback(outcomeMsg)
       } else {
-        setManualFeedback('已刷新状态，但该账号仍未登录，请确认终端登录已完成。')
+        setManualFeedback('已刷新状态，但该账号尚未通过在线校验，请确认终端登录已完成。')
       }
     } finally {
+      manualBusy.current = false
       if (mountedRef.current) setRefreshingManualAuth(false)
     }
   }
@@ -786,9 +779,8 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       if (res.status) applyStatus(res.status)
       if (res.ok) {
         if (accountId) {
-          const updatedLabel =
-            res.status?.accounts.find(a => a.id === accountId)?.label ?? targetAccount?.label ?? accountId
-          setBatchMsg(`已切换为「${updatedLabel}」，下一轮对话将立即使用此账号。`)
+          const updated = res.status?.accounts.find(a => a.id === accountId) ?? targetAccount
+          setBatchMsg(`已将「${updated?.label ?? accountId}」设为优先账号。`)
         } else {
           setBatchMsg('已切换为多账号自动轮换模式。')
         }
@@ -808,11 +800,11 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       return
     }
     const submittedLoginId = wizardLogin.loginId
-    const submittedStepVersion = wizardLogin.stepVersion
     if (!localLoginRef.current && submittedLoginId) {
       localLoginRef.current = wizardLogin
-      activeLoginIdRef.current = submittedLoginId
+      windowLoginOwnerStore.setOwnedLoginId(submittedLoginId)
     }
+    const submitSeq = ++codeSubmitSeqRef.current
     setSubmittingCode(true)
     setLoginFeedback('')
     try {
@@ -820,10 +812,9 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       if (!mountedRef.current) return
       const transition = await resolveSubmissionWithConflictSync(res, {
         requestLoginId: submittedLoginId,
-        requestStepVersion: submittedStepVersion,
         getCurrentLocalLogin: () => localLoginRef.current,
-        getActiveLoginId: () => activeLoginIdRef.current,
-        getCancelledLoginIds: () => cancelledLoginIdsRef.current,
+        getActiveLoginId: () => windowLoginOwnerStore.getOwnedLoginId(),
+        getCancelledLoginIds: () => windowLoginOwnerStore.getCancelledLoginIds(),
         getCurrentAccounts: () => accountsRef.current,
         prevAccountsCount: prevAccountsCountRef.current,
         fallbackError: '授权码验证失败，请重新打开登录页后再试。',
@@ -835,70 +826,30 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       if (!mountedRef.current) return
       applyTransitionResult(transition, { clearPopupNotice: true })
     } finally {
-      if (mountedRef.current) setSubmittingCode(false)
+      if (mountedRef.current && codeSubmitSeqRef.current === submitSeq) {
+        setSubmittingCode(false)
+      }
     }
   }
 
-  const handleSubmitStep = async (stepKey: string, input: AccountLoginStepInput): Promise<void> => {
-    if (!wizardLogin || submittingStep) return
-    const submittedLoginId = input.loginId
-    const submittedStepVersion = input.stepVersion
-    if (!localLoginRef.current && submittedLoginId) {
-      localLoginRef.current = wizardLogin
-      activeLoginIdRef.current = submittedLoginId
-    }
-    setSubmittingStep(stepKey)
-    setLoginFeedback('')
-    try {
-      const res = await submitAccountLoginStep(input)
-      if (!mountedRef.current) return
-      const transition = await resolveSubmissionWithConflictSync(res, {
-        requestLoginId: submittedLoginId,
-        requestStepVersion: submittedStepVersion,
-        getCurrentLocalLogin: () => localLoginRef.current,
-        getActiveLoginId: () => activeLoginIdRef.current,
-        getCancelledLoginIds: () => cancelledLoginIdsRef.current,
-        getCurrentAccounts: () => accountsRef.current,
-        prevAccountsCount: prevAccountsCountRef.current,
-        fallbackError: '当前步骤未能完成，请重试或改用 SSH 终端手动登录。',
-        fetchLatestState: id => fetchAccountLoginState(id),
-        onStatus: status => {
-          if (mountedRef.current) applyStatus(status)
-        },
-      })
-      if (!mountedRef.current) return
-      applyTransitionResult(transition)
-    } finally {
-      if (mountedRef.current) setSubmittingStep('')
-    }
-  }
-
-  const handleSubmitManualProject = async (): Promise<void> => {
-    if (!wizardLogin || wizardLogin.stepVersion == null) return
-    const checked = validateGcpProjectId(gcpProjectInput.trim())
-    if (!checked.ok) {
-      setLoginFeedback(checked.error)
-      return
-    }
-    await handleSubmitStep('manual_project_submit', {
-      loginId: wizardLogin.loginId,
-      stepVersion: wizardLogin.stepVersion,
-      action: 'manual_project',
-      gcpProjectId: checked.value,
-      gcpLocation: gcpLocationInput,
-    })
-  }
-
-  const handleCancelLogin = async (loginId?: string): Promise<void> => {
-    startRequestSeqRef.current += 1
-    const targetLoginId = loginId !== undefined ? loginId : (activeLoginIdRef.current ?? wizardLogin?.loginId ?? '')
+  const handleCancelLogin = async (opts?: { closeOnly?: boolean }): Promise<void> => {
+    const { cancelledOwnedLoginId, startSeq } = windowLoginOwnerStore.invalidateAll({ cancelOwned: true })
+    const targetLoginId = (cancelledOwnedLoginId ?? localLoginRef.current?.loginId ?? wizardLogin?.loginId ?? '').trim()
     if (targetLoginId) {
-      cancelledLoginIdsRef.current.add(targetLoginId)
+      windowLoginOwnerStore.markCancelled(targetLoginId)
     }
-    setBusinessStartFailure(null)
-    resetWizardUiAfterDone()
-    const res = await cancelAccountLogin(targetLoginId || undefined)
-    if (mountedRef.current && res.status) applyStatus(res.status)
+    setStartingTarget('')
+    resetWizardUiAfterDone({ clearOwnerId: true })
+    if (opts?.closeOnly || !targetLoginId) return
+    const res = await cancelAccountLogin(targetLoginId)
+    if (
+      mountedRef.current &&
+      res.status &&
+      windowLoginOwnerStore.getStartSeq() === startSeq &&
+      !windowLoginOwnerStore.getOwnedLoginId()
+    ) {
+      applyStatus(res.status)
+    }
   }
 
   const handleCopyAuthUrl = async (url: string): Promise<void> => {
@@ -914,6 +865,8 @@ export const AccountsPanel = React.memo(function AccountsPanel({
     if (ok) {
       setCopiedManualCmd(true)
       setTimeout(() => setCopiedManualCmd(false), 2000)
+    } else {
+      setManualFeedback('未能复制命令，请选中上方命令并手动复制。')
     }
   }
 
@@ -940,9 +893,79 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   }
 
   const renderLoginWizard = (): unknown => {
+    if (wizardDisplay.kind === 'starting_local') {
+      const isRehydrating = wizardDisplay.reason === 'rehydrating'
+      return h(
+        'div',
+        {
+          className: 'agy-acp-wizard',
+          role: 'region',
+          'aria-label': isRehydrating ? '正在恢复当前窗口登录向导' : '正在启动当前窗口登录向导',
+        },
+        h(
+          'div',
+          { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h(
+              'strong',
+              { style: { fontSize: '13.5px' } },
+              'Google 账号登录',
+            ),
+            h(
+              'span',
+              {
+                className: rehydrateError
+                  ? 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--warn'
+                  : 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info',
+              },
+              isRehydrating
+                ? rehydrateError
+                  ? '登录状态同步失败'
+                  : '正在恢复当前窗口登录…'
+                : '正在启动登录会话…',
+            ),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+            isRehydrating && rehydrateError && ownerSnap.ownedLoginId
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => void triggerRehydrateOwnedLogin(ownerSnap.ownedLoginId!, { force: true }),
+                    className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
+                  },
+                  '重试同步',
+                )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => void handleCancelLogin(),
+                className: 'agy-acp-btn agy-acp-btn--sm',
+              },
+              isRehydrating ? '取消登录' : '取消启动',
+            ),
+          ),
+        ),
+        h(
+          'p',
+          {
+            className: 'agy-acp-caption',
+            style: { margin: '6px 0 0', color: rehydrateError ? theme.stateWarn : theme.textSecondary },
+          },
+          isRehydrating
+            ? rehydrateError || '检测到本窗口仍有进行中的登录会话，正在重新拉取官方登录界面与最新状态…'
+            : '正在本窗口准备 Google 授权登录，请稍候…',
+        ),
+      )
+    }
+
     if (wizardDisplay.kind === 'other_window') {
-      const remoteLogin = wizardDisplay.login
-      const remoteIsBusiness = remoteLogin.authMethod === 'oauth-business'
       return h(
         'div',
         {
@@ -956,32 +979,19 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           h(
             'strong',
             { style: { fontSize: '12.5px' } },
-            remoteIsBusiness ? '另一窗口正在进行企业号登录' : '另一窗口正在进行登录',
+            '另一窗口正在进行登录',
           ),
           h(
             'div',
             { className: 'agy-acp-caption', style: { marginTop: '2px', color: theme.textSecondary } },
-            '另一窗口正在进行登录，请在该窗口完成或点击取消。',
+            '另一窗口正在进行登录，请在该窗口完成或取消；当前窗口仅展示只读提示，不支持跨窗口操作或取消。',
           ),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            onClick: () => void handleCancelLogin(''),
-            className: 'agy-acp-btn agy-acp-btn--sm',
-          },
-          '取消登录',
         ),
       )
     }
 
     if (!wizardLogin) return null
-    const isBusiness = wizardLogin.authMethod === 'oauth-business'
     const isWaitingCode = wizardLogin.state === 'awaiting_code'
-    const isWaitingSub = wizardLogin.state === 'awaiting_subscription'
-    const isWaitingProject = wizardLogin.state === 'awaiting_project'
-    const isWaitingSelfAssign = wizardLogin.state === 'awaiting_self_assign'
     const isBusy =
       wizardLogin.state === 'starting' ||
       wizardLogin.state === 'exchanging' ||
@@ -999,112 +1009,15 @@ export const AccountsPanel = React.memo(function AccountsPanel({
             ? 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info'
             : 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--warn'
 
-    const wizardTitle = isBusiness
-      ? isNew && !isDone
-        ? '企业号 · Google Cloud 项目登录'
-        : `企业号 · Google Cloud 项目登录 · ${wizardLogin.accountLabel}`
-      : isNew && !isDone
-        ? '个人 Google 账号登录 · 添加新账号'
-        : `个人 Google 账号登录 · ${wizardLogin.accountLabel}`
-
-    const projectValidation = gcpProjectInput.trim() ? validateGcpProjectId(gcpProjectInput.trim()) : null
-    const busyText =
-      wizardLogin.state === 'verifying'
-        ? '正在保存隔离凭据并向 Google 在线验证企业号权限与模型列表，请稍候…'
-        : wizardLogin.state === 'exchanging'
-          ? isBusiness
-            ? '正在验证授权码并读取可用企业订阅与项目列表，请稍候…'
-            : '正在验证授权并识别账号，请稍候…'
-          : '请稍候，正在启动隔离登录进程并准备 Google 授权页…'
-
-    const renderEnterpriseFallbackBox = (highlight: boolean): unknown => {
-      if (!isBusiness) return null
-      const inlineCmd = wizardLogin.manualCommand
-      return h(
-        'div',
-        {
-          className: highlight
-            ? 'agy-acp-wizard-fallback agy-acp-wizard-fallback--highlight'
-            : 'agy-acp-wizard-fallback',
-        },
-        h(
-          'div',
-          { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-          h(
-            'div',
-            { style: { flex: '1 1 240px', minWidth: 0 } },
-            h(
-              'div',
-              { style: { fontSize: '12.5px', fontWeight: 600 } },
-              highlight ? '页面引导未完成？可改用 SSH 终端手动登录（兜底）' : '在 SSH 终端手动登录（兜底）',
-            ),
-            h(
-              'div',
-              { className: 'agy-acp-caption', style: { marginTop: '2px' } },
-              '遇到企业 SSO、复杂终端菜单或远程服务器环境时，可在隔离目录中手动登录，再一键刷新接管。',
-            ),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              disabled: Boolean(preparingManualTarget) || !agyFound,
-              onClick: () =>
-                void handlePrepareManualLogin({
-                  accountId: isNew ? undefined : wizardLogin.accountId,
-                  accountLabel: wizardLogin.accountLabel,
-                  proxyUrl: isNew ? newAccountProxy.trim() || undefined : undefined,
-                  gcpProjectId: gcpProjectInput.trim() || wizardLogin.gcpProjectId || undefined,
-                  gcpLocation: gcpLocationInput,
-                }),
-              className: highlight
-                ? 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm'
-                : 'agy-acp-btn agy-acp-btn--sm',
-            },
-            preparingManualTarget ? '正在生成终端命令…' : '在 SSH 终端手动登录（兜底）',
-          ),
-        ),
-        inlineCmd
-          ? h(
-              'div',
-              { style: { marginTop: '8px' } },
-              h('pre', { className: 'agy-acp-env-log', style: { marginBottom: '6px' } }, inlineCmd),
-              h(
-                'div',
-                { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => void handleCopyManualCommand(inlineCmd),
-                    className: 'agy-acp-btn agy-acp-btn--sm',
-                  },
-                  copiedManualCmd ? '已复制命令' : '复制终端命令',
-                ),
-                !isNew
-                  ? h(
-                      'button',
-                      {
-                        type: 'button',
-                        disabled: refreshingManualAuth,
-                        onClick: () => void handleRefreshManualAuth(wizardLogin.accountId, wizardLogin.accountLabel),
-                        className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
-                      },
-                      refreshingManualAuth ? '正在验证…' : '我已在终端完成登录，刷新接管',
-                    )
-                  : null,
-              ),
-            )
-          : null,
-      )
-    }
+    const wizardTitle = isNew && !isDone ? '个人 Google 账号登录 · 添加新账号' : `个人 Google 账号登录 · ${wizardLogin.accountLabel}`
+    const busyText = wizardLogin.state === 'starting' ? '正在准备 Google 授权页…' : '正在验证授权并识别账号，请稍候…'
 
     return h(
       'div',
       {
         className: 'agy-acp-wizard',
         role: 'region',
-        'aria-label': isBusiness ? '企业号 Google Cloud 项目登录向导' : 'Google 账号登录向导',
+        'aria-label': 'Google 账号登录向导',
       },
       h(
         'div',
@@ -1117,18 +1030,13 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           wizardLogin.proxyDisplay
             ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm' }, `代理 ${wizardLogin.proxyDisplay}`)
             : null,
-          wizardLogin.gcpProjectId
-            ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm' }, `项目 ${wizardLogin.gcpProjectId}`)
-            : null,
-          wizardLogin.gcpLocation
-            ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm' }, `区域 ${wizardLogin.gcpLocation}`)
-            : null,
         ),
         h(
           'button',
           {
             type: 'button',
-            onClick: () => void handleCancelLogin(),
+            disabled: !(isDone || isFailed) && !wizardLogin.loginId,
+            onClick: () => void handleCancelLogin({ closeOnly: isDone || isFailed }),
             className: 'agy-acp-btn agy-acp-btn--sm',
           },
           isDone || isFailed ? '关闭' : '取消登录',
@@ -1143,7 +1051,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           )
         : h('p', { className: 'agy-acp-caption', style: { margin: '6px 0 0', color: theme.textSecondary } }, wizardLogin.message),
 
-      // Step 1: OAuth authorization code paste
+      // Dedicated OAuth link & authorization code step (`awaiting_code`)
       isWaitingCode && wizardLogin.authUrl
         ? h(
             'div',
@@ -1171,7 +1079,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
                   placeholder: '粘贴浏览器里给出的授权码，或跳转后的完整网址',
                   'aria-label': 'Google 授权码或回调网址',
                   className: 'agy-acp-input',
-                  style: { flex: '1 1 260px', minWidth: '200px' },
+                  style: { flex: '1 1 240px', minWidth: 'min(100%, 200px)' },
                 }),
                 h(
                   'button',
@@ -1181,22 +1089,16 @@ export const AccountsPanel = React.memo(function AccountsPanel({
                     onClick: () => void handleSubmitCode(),
                     className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
                   },
-                  submittingCode ? '正在验证…' : isBusiness ? '提交并继续下一步' : '提交完成登录',
+                  submittingCode ? '正在验证…' : '提交完成登录',
                 ),
               ),
-              isBusiness
+              isNew
                 ? h(
                     'p',
                     { className: 'agy-acp-caption', style: { margin: '5px 0 0' } },
-                    '提交授权码后将进入下一步，由你选择企业订阅或手动填写 Google Cloud 项目 ID。',
+                    '登录完成后会自动识别 Google 邮箱并命名账号，创建独立隔离目录，无需手动填写表单。',
                   )
-                : isNew
-                  ? h(
-                      'p',
-                      { className: 'agy-acp-caption', style: { margin: '5px 0 0' } },
-                      '登录完成后会自动识别 Google 邮箱并命名账号，创建独立隔离目录，无需手动填写表单。',
-                    )
-                  : null,
+                : null,
             ),
 
             h(
@@ -1250,21 +1152,20 @@ export const AccountsPanel = React.memo(function AccountsPanel({
                     h('input', {
                       type: 'text',
                       value: newAccountProxy,
-                      disabled: Boolean(startingTarget),
+                      disabled: Boolean(effectiveStartingTarget),
                       onChange: (ev: { target: { value: string } }) => setNewAccountProxy(ev.target.value),
                       placeholder: '如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080',
                       className: 'agy-acp-input',
-                      style: { flex: '1 1 220px', minWidth: '180px' },
+                      style: { flex: '1 1 220px', minWidth: 'min(100%, 180px)' },
                     }),
                     h(
                       'button',
                       {
                         type: 'button',
-                        disabled: Boolean(startingTarget),
+                        disabled: Boolean(effectiveStartingTarget),
                         onClick: () =>
                           void launchOAuthFlow({
                             proxyUrl: newAccountProxy.trim() || undefined,
-                            authMethod: wizardLogin.authMethod,
                           }),
                         className: 'agy-acp-btn agy-acp-btn--sm',
                       },
@@ -1273,239 +1174,6 @@ export const AccountsPanel = React.memo(function AccountsPanel({
                   ),
                 )
               : null,
-          )
-        : null,
-
-      // Step 2A: Enterprise subscription selection
-      isWaitingSub
-        ? h(
-            'div',
-            { className: 'agy-acp-wizard-step', style: { marginTop: '10px', display: 'grid', gap: '8px' } },
-            h(
-              'div',
-              { style: { fontSize: '12.5px', fontWeight: 600 } },
-              '请选择要绑定的 Gemini Enterprise 订阅：',
-            ),
-            wizardLogin.subscriptions && wizardLogin.subscriptions.length > 0
-              ? h(
-                  'div',
-                  { style: { display: 'grid', gap: '6px' } },
-                  ...wizardLogin.subscriptions.map(sub => {
-                    const detailParts = [
-                      sub.projectId ? `项目 ${sub.projectId}` : null,
-                      sub.location ? `区域 ${sub.location}` : null,
-                      sub.detail || null,
-                    ].filter(Boolean)
-                    const stepKey = `sub:${sub.id}`
-                    return h(
-                      'div',
-                      { key: sub.id, className: 'agy-acp-sub-option' },
-                      h(
-                        'div',
-                        { style: { minWidth: 0, flex: '1 1 200px' } },
-                        h('div', { style: { fontSize: '13px', fontWeight: 600 } }, sub.label),
-                        detailParts.length > 0
-                          ? h('div', { className: 'agy-acp-caption', style: { marginTop: '2px' } }, detailParts.join(' · '))
-                          : null,
-                      ),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          disabled: Boolean(submittingStep) || wizardLogin.stepVersion == null,
-                          onClick: () => {
-                            if (wizardLogin.stepVersion == null) return
-                            void handleSubmitStep(stepKey, {
-                              loginId: wizardLogin.loginId,
-                              stepVersion: wizardLogin.stepVersion,
-                              action: 'select_subscription',
-                              subscriptionId: sub.id,
-                            })
-                          },
-                          className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
-                        },
-                        submittingStep === stepKey ? '正在选择…' : '选择此订阅',
-                      ),
-                    )
-                  }),
-                )
-              : h(
-                  'div',
-                  { className: 'agy-acp-caption' },
-                  '暂未识别到可直接选择的订阅条目，请尝试手动输入 Google Cloud 项目 ID。',
-                ),
-            wizardLogin.canEnterProjectManually
-              ? h(
-                  'div',
-                  { style: { display: 'flex', justifyContent: 'flex-start', paddingTop: '2px' } },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      disabled: Boolean(submittingStep) || wizardLogin.stepVersion == null,
-                      onClick: () => {
-                        if (wizardLogin.stepVersion == null) return
-                        void handleSubmitStep('manual_project_switch', {
-                          loginId: wizardLogin.loginId,
-                          stepVersion: wizardLogin.stepVersion,
-                          action: 'manual_project',
-                        })
-                      },
-                      className: 'agy-acp-btn agy-acp-btn--sm',
-                    },
-                    submittingStep === 'manual_project_switch'
-                      ? '正在切换…'
-                      : '找不到订阅？手动输入 Google Cloud 项目 ID',
-                  ),
-                )
-              : null,
-          )
-        : null,
-
-      // Step 2B: Manual GCP project ID & region
-      isWaitingProject
-        ? h(
-            'div',
-            { className: 'agy-acp-wizard-step', style: { marginTop: '10px', display: 'grid', gap: '8px' } },
-            h(
-              'div',
-              { style: { fontSize: '12.5px', fontWeight: 600 } },
-              '手动填写 Google Cloud 项目 ID 与区域：',
-            ),
-            h(
-              'div',
-              { className: 'agy-acp-form-grid' },
-              h(
-                'label',
-                { style: { display: 'grid', gap: '4px' } },
-                h('span', { className: 'agy-acp-caption', style: { fontWeight: 600, color: theme.textPrimary } }, 'Google Cloud 项目 ID'),
-                h('input', {
-                  type: 'text',
-                  value: gcpProjectInput,
-                  disabled: Boolean(submittingStep),
-                  onChange: (ev: { target: { value: string } }) => setGcpProjectInput(ev.target.value),
-                  onKeyDown: (ev: { key: string }) => {
-                    if (ev.key === 'Enter') void handleSubmitManualProject()
-                  },
-                  placeholder: '例如：my-company-genai-prod',
-                  'aria-label': 'Google Cloud 项目 ID',
-                  className: 'agy-acp-input',
-                }),
-              ),
-              h(
-                'label',
-                { style: { display: 'grid', gap: '4px' } },
-                h('span', { className: 'agy-acp-caption', style: { fontWeight: 600, color: theme.textPrimary } }, '区域（Location）'),
-                h(
-                  'select',
-                  {
-                    value: gcpLocationInput,
-                    disabled: Boolean(submittingStep),
-                    onChange: (ev: { target: { value: string } }) =>
-                      setGcpLocationInput(normalizeGcpLocation(ev.target.value)),
-                    'aria-label': 'Google Cloud 区域',
-                    className: 'agy-acp-select',
-                  },
-                  ...GCP_LOCATION_OPTIONS.map(opt => h('option', { key: opt.value, value: opt.value }, opt.label)),
-                ),
-              ),
-            ),
-            projectValidation && !projectValidation.ok
-              ? h(
-                  'div',
-                  { className: 'agy-acp-caption', style: { color: theme.stateWarn } },
-                  projectValidation.error,
-                )
-              : h(
-                  'div',
-                  { className: 'agy-acp-caption' },
-                  '仅绑定所填企业项目与区域，6–30 位小写字母、数字或短横线，以字母开头。',
-                ),
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  disabled:
-                    Boolean(submittingStep) ||
-                    wizardLogin.stepVersion == null ||
-                    !gcpProjectInput.trim() ||
-                    Boolean(projectValidation && !projectValidation.ok),
-                  onClick: () => void handleSubmitManualProject(),
-                  className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
-                },
-                submittingStep === 'manual_project_submit' ? '正在提交项目…' : '确认项目并继续',
-              ),
-            ),
-          )
-        : null,
-
-      // Step 3: Explicit self-assign license confirmation
-      isWaitingSelfAssign
-        ? h(
-            'div',
-            {
-              className: 'agy-acp-notice agy-acp-notice--warn',
-              role: 'alert',
-              style: { marginTop: '10px', marginBottom: 0, display: 'grid', gap: '8px' },
-            },
-            h(
-              'div',
-              null,
-              h('strong', { style: { fontSize: '12.5px', display: 'block', marginBottom: '4px' } }, '需要你手动确认企业许可分配'),
-              h(
-                'div',
-                { style: { fontSize: '12.5px', color: theme.textPrimary } },
-                wizardLogin.selfAssignPrompt || '系统检测到需要为当前账号自助分配企业许可，请确认是否继续分配？',
-              ),
-              h(
-                'div',
-                { className: 'agy-acp-caption', style: { marginTop: '4px' } },
-                '此操作可能占用企业组织的许可配额，不会自动代你同意，请点击下方按钮确认或取消。',
-              ),
-            ),
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  disabled: Boolean(submittingStep) || wizardLogin.stepVersion == null,
-                  onClick: () => {
-                    if (wizardLogin.stepVersion == null) return
-                    void handleSubmitStep('self_assign_yes', {
-                      loginId: wizardLogin.loginId,
-                      stepVersion: wizardLogin.stepVersion,
-                      action: 'confirm_self_assign',
-                      confirm: true,
-                    })
-                  },
-                  className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
-                },
-                submittingStep === 'self_assign_yes' ? '正在分配并验证…' : '确认分配许可',
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  disabled: Boolean(submittingStep) || wizardLogin.stepVersion == null,
-                  onClick: () => {
-                    if (wizardLogin.stepVersion == null) return
-                    void handleSubmitStep('self_assign_no', {
-                      loginId: wizardLogin.loginId,
-                      stepVersion: wizardLogin.stepVersion,
-                      action: 'confirm_self_assign',
-                      confirm: false,
-                    })
-                  },
-                  className: 'agy-acp-btn agy-acp-btn--sm',
-                },
-                submittingStep === 'self_assign_no' ? '正在取消…' : '取消',
-              ),
-            ),
           )
         : null,
 
@@ -1518,12 +1186,12 @@ export const AccountsPanel = React.memo(function AccountsPanel({
               'button',
               {
                 type: 'button',
-                disabled: Boolean(startingTarget),
+                disabled: Boolean(effectiveStartingTarget),
                 onClick: () =>
                   void launchOAuthFlow(
                     isNew
-                      ? { proxyUrl: newAccountProxy.trim() || undefined, authMethod: wizardLogin.authMethod }
-                      : { accountId: wizardLogin.accountId, authMethod: wizardLogin.authMethod },
+                      ? { proxyUrl: newAccountProxy.trim() || undefined }
+                      : { accountId: wizardLogin.accountId },
                   ),
                 className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
               },
@@ -1532,7 +1200,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           )
         : null,
 
-      isBusy
+      isBusy && busyText
         ? h('div', { className: 'agy-acp-caption', style: { marginTop: '8px' } }, busyText)
         : null,
 
@@ -1548,8 +1216,6 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           )
         : null,
 
-      // Enterprise SSH terminal manual fallback (highlighted on failure, always available at bottom of business wizard)
-      renderEnterpriseFallbackBox(isFailed),
     )
   }
 
@@ -1655,7 +1321,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
 
   const accountListCard = h(
     'section',
-    { className: 'agy-acp-card' },
+    { key: 'accounts', className: 'agy-acp-card' },
     h(
       'div',
       { className: 'agy-acp-section-head' },
@@ -1676,36 +1342,23 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           'button',
           {
             type: 'button',
-            disabled: Boolean(startingTarget) || !agyFound,
+            disabled: Boolean(effectiveStartingTarget) || !agyFound,
             title: !agyFound ? '请先在顶部一键安装 agy CLI' : '直接打开 Google 登录页添加个人独立账号',
-            onClick: () => void launchOAuthFlow({ authMethod: 'oauth-personal' }),
+            onClick: () => void launchOAuthFlow({}),
             className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
           },
-          startingTarget === '__new_personal__' ? '正在打开 Google 登录…' : '+ 添加个人号',
+          effectiveStartingTarget === '__new_personal__' ? '正在打开 Google 登录…' : '+ 添加个人号',
         ),
         h(
           'button',
           {
             type: 'button',
-            disabled: Boolean(startingTarget) || !agyFound,
-            title: !agyFound ? '请先在顶部一键安装 agy CLI' : '通过 Google Cloud 项目 / Gemini Enterprise 订阅添加企业号',
-            onClick: () => void launchOAuthFlow({ authMethod: 'oauth-business' }),
+            disabled: enterpriseUnavailable || !agyFound || Boolean(preparingManualTarget || manualLogin || refreshingManualAuth),
+            title: !agyFound ? '请先在顶部安装 agy CLI' : '在 DSH 所在机器的终端完成企业登录',
+            onClick: () => void handlePrepareManualLogin(),
             className: 'agy-acp-btn agy-acp-btn--sm',
           },
-          startingTarget === '__new_business__' ? '正在打开企业号登录…' : '+ 添加企业号（GCP 项目）',
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            disabled: Boolean(preparingManualTarget) || !agyFound,
-            title: !agyFound
-              ? '请先在顶部一键安装 agy CLI'
-              : '无需依赖 PTY 向导，直接在 SSH 终端使用隔离目录登录新企业号（兜底）',
-            onClick: () => void handlePrepareManualLogin({}),
-            className: 'agy-acp-btn agy-acp-btn--sm',
-          },
-          preparingManualTarget === '__manual_new__' ? '正在生成终端命令…' : '终端登录企业号',
+          preparingManualTarget === '__manual_new__' ? '正在生成终端命令…' : '+ 添加企业号（终端）',
         ),
         enabledCount > 0
           ? h(
@@ -1722,23 +1375,12 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       ),
     ),
 
-    renderLoginWizard(),
-    businessStartFailure
-      ? h(BusinessStartFallbackBanner, {
-          failure: businessStartFailure,
-          preparing: Boolean(preparingManualTarget),
-          agyFound,
-          onStartManualLogin: () =>
-            void handlePrepareManualLogin({
-              accountId: businessStartFailure.accountId,
-              accountLabel: businessStartFailure.accountLabel,
-              proxyUrl: businessStartFailure.proxyUrl,
-            }),
-          onDismiss: () => setBusinessStartFailure(null),
-        })
+    enterpriseUnavailable
+      ? h('p', { role: 'note', className: 'agy-acp-notice agy-acp-notice--warn' }, WINDOWS_ENTERPRISE_NOTICE)
       : null,
-    manualLogin
-      ? h(ManualLoginFallbackPanel, {
+    renderLoginWizard(),
+    manualLogin && !enterpriseUnavailable
+      ? h(ManualEnterpriseLoginPanel, {
           manualLogin,
           copiedCommand: copiedManualCmd,
           refreshing: refreshingManualAuth,
@@ -1746,6 +1388,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           onCopyCommand: () => void handleCopyManualCommand(manualLogin.manualCommand),
           onRefreshAuth: () => void handleRefreshManualAuth(manualLogin.accountId, manualLogin.accountLabel),
           onClose: () => {
+            if (manualBusy.current) return
             setManualLogin(null)
             setManualFeedback('')
           },
@@ -1834,7 +1477,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       : null,
 
     accounts.length > 0
-      ? visibleAccounts.map(account => {
+      ? accounts.map(account => {
           const canSwitch =
             account.enabled &&
             !account.isPreferred &&
@@ -1845,30 +1488,18 @@ export const AccountsPanel = React.memo(function AccountsPanel({
             account,
             geoFenceMode,
             agyFound,
-            canToggleEnabled: account.editable || (account.id === DEFAULT_ACCOUNT_ID && hasMultipleAccounts),
+            canToggleEnabled: account.editable,
             canSwitch,
             switching: switchingId === account.id,
-            hasMultipleAccounts,
-            startingLogin: startingTarget === account.id,
+            startingLogin: effectiveStartingTarget === account.id,
             preparingManualLogin: preparingManualTarget === account.id,
+            manualLoginDisabled: enterpriseUnavailable || Boolean(preparingManualTarget || refreshingManualAuth),
             autoRefreshing: Boolean(autoRefreshingIds[account.id]),
             autoQuotaError: autoQuotaErrors[account.id] || '',
             applyStatus,
             onSelect: () => void handleSelectAccount(account.id),
-            onStartLogin: () =>
-              void launchOAuthFlow({
-                accountId: account.id,
-                authMethod: account.authMethod,
-              }),
-            onManualLogin: isManagedBusiness
-              ? () =>
-                  void handlePrepareManualLogin({
-                    accountId: account.id,
-                    accountLabel: account.label,
-                    gcpProjectId: account.gcpProjectId,
-                    gcpLocation: normalizeGcpLocation(account.gcpLocation),
-                  })
-              : undefined,
+            onStartLogin: account.authMethod === 'oauth-business' ? undefined : () => void launchOAuthFlow({ accountId: account.id }),
+            onManualLogin: isManagedBusiness ? () => void handlePrepareManualLogin(account) : undefined,
             onEdit: account.editable ? () => openEditForm(account) : undefined,
             onToggleEnabled: () => void handleToggleEnabled(account),
             onRemove: account.editable ? (purgeData: boolean) => void handleRemoveAccount(account, purgeData) : undefined,
@@ -1877,35 +1508,14 @@ export const AccountsPanel = React.memo(function AccountsPanel({
       : h(
           'div',
           { className: 'agy-acp-muted', style: { padding: '12px 0' } },
-          '尚未收到账号状态。请检查账号配置及插件是否启用，或点击右上角「+ 添加个人号」/「+ 添加企业号（GCP 项目）」直接登录。',
+          '尚未添加账号。请从上方添加个人号或企业号，或在宿主配置中指定账号。插件不会自动使用终端的登录账号。',
         ),
-
-    collapsedDefault
-      ? h(
-          'div',
-          { className: 'agy-acp-collapsed-default' },
-          h(
-            'span',
-            { className: 'agy-acp-caption' },
-            `已停用：本机默认账号 (${DEFAULT_ACCOUNT_ID}) · 复用终端 agy 登录态`,
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'agy-acp-btn agy-acp-btn--sm',
-              onClick: () => void handleToggleEnabled(collapsedDefault),
-            },
-            '启用',
-          ),
-        )
-      : null,
   )
+  const usageCard = h(AccountUsagePanel, { key: 'usage', accounts, accountUsage, applyStatus })
   return h(
     React.Fragment,
     null,
-    h(AccountUsagePanel, { accounts, accountUsage, applyStatus }),
-    accountListCard,
+    ...(accounts.length ? [usageCard, accountListCard] : [accountListCard, usageCard]),
     h(ModelRoutingPanel, {
       accounts,
       models,

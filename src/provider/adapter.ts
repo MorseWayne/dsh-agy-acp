@@ -120,12 +120,14 @@ export class AcpAdapter extends LlmAdapter {
 
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     signal?.throwIfAborted()
+    this.deps.pool.assertModelAccountAvailable(model)
     const models = await this.deps.pool.refreshModels(undefined, signal).catch((err: unknown) => {
       signal?.throwIfAborted()
       if (err instanceof LlmError) throw err
       throw new LlmError(formatCatalogProbeError(err), 'DISCOVERY_FAILED', { cause: err })
     })
     signal?.throwIfAborted()
+    this.deps.pool.assertModelAccountAvailable(model)
     const matched = models.find((m) => m.value === model)
     return this.modelInfo(model, matched, this.inputModalities(), this.deps.pool.contextWindowFor(model))
   }
@@ -198,6 +200,8 @@ export class AcpAdapter extends LlmAdapter {
       throw new Error('Antigravity requires an identified DSH conversation turn; auxiliary calls cannot execute native tools')
     }
 
+    const requestedModel = options.model || cfg.defaultModel || ''
+    this.deps.pool.assertModelAccountAvailable(requestedModel)
     const hasMirrorTool = Boolean(options.tools?.some((t) => t.name === MIRROR_TOOL_NAME))
     const runCodeTool = options.tools?.find((t) => t.name === WRAPPER_TOOL_NAME)
     const isCodeMode = Boolean(runCodeTool) && !hasMirrorTool
@@ -251,7 +255,6 @@ export class AcpAdapter extends LlmAdapter {
 
     // 2. Fresh turn over persistent ACP session (with automatic 429/geo failover + 1x pre-output crash recovery).
     const cwd = this.deps.pool.policy(sessionKey).workspaceRoot
-    const requestedModel = options.model || cfg.defaultModel || ''
     const triedAccounts = new Set<string>()
     let crashRetried = recoveryPolicy !== undefined
     let nextBlockIndex = 0
@@ -378,7 +381,7 @@ export class AcpAdapter extends LlmAdapter {
       // Peek first item before yielding so quota/429/geo failover and pre-output crash recovery stay seamless.
       // Never fail over on TOS_VIOLATION to avoid cascading bans across backup accounts.
       const firstItem = await rec.waitFor(0, options.signal)
-      if (firstItem?.kind === 'error' && !(firstItem.error instanceof AcpProcessExitError) && !turn.permissions.requests && !options.signal?.aborted) {
+      if (firstItem?.kind === 'error' && !firstItem.noAccountFailover && !(firstItem.error instanceof AcpProcessExitError) && !turn.permissions.requests && !options.signal?.aborted) {
         const isTosErr =
           isTosViolationError(firstItem.error) ||
           (firstItem.error instanceof LlmError && firstItem.error.code === 'ACP_TOS_VIOLATION')
@@ -477,10 +480,12 @@ export class AcpAdapter extends LlmAdapter {
           const cancelled = signal?.aborted || rec.isCancelled || res.stopReason === 'cancelled' || res.stopReason === 'aborted'
           rec.diagnostics.summary(this.deps.log, { sessionKey, ...usageMeta, mode: policy.mode, preset: policy.preset, approval: policy.approval },
             res.stopReason, cancelled)
-          const hiddenFailure = cancelled
-            ? undefined
-            : (outcomeWatcher.check(res) ??
-              evaluateInlineWarningFallback(res.stopReason, rec.inlineMessageText, rec.hasThoughtOrTool, res.usage))
+          const reason = rec.finishReason(cancelled ? 'cancelled' : res.stopReason)
+          // Keep independent, per-prompt trajectory evidence (e.g. TOS/geo). An abnormal
+          // terminal reason itself is neither evidence against this account nor eligible for replay.
+          const noAccountFailover = reason.kind !== 'stop' && res.stopReason !== 'refusal'
+          const hiddenFailure = cancelled ? undefined : outcomeWatcher.check(res) ?? (!noAccountFailover &&
+            evaluateInlineWarningFallback(res.stopReason, rec.inlineMessageText, rec.hasThoughtOrTool, res.usage))
           if (hiddenFailure) {
             if (res.usage) this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: false })
             if (hiddenFailure.kind === 'tos') {
@@ -491,7 +496,7 @@ export class AcpAdapter extends LlmAdapter {
               this.deps.pool.reportAccountFailure(session.accountId, targetModel, tosErr, { code: 'TOS_VIOLATION' })
               if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
               cleanupTurn()
-              rec.fail(tosErr)
+              rec.fail(tosErr, noAccountFailover)
               return
             }
             if (hiddenFailure.kind === 'geo') {
@@ -504,7 +509,7 @@ export class AcpAdapter extends LlmAdapter {
               this.deps.pool.reportAccountFailure(session.accountId, targetModel, geoErr, { code: 'FAILED_PRECONDITION' })
               if (this.deps.pool.owns(session)) this.deps.pool.invalidate(sessionKey)
               cleanupTurn()
-              rec.fail(geoErr)
+              rec.fail(geoErr, noAccountFailover)
               return
             }
             if (hiddenFailure.sessionBroken) {
@@ -514,7 +519,7 @@ export class AcpAdapter extends LlmAdapter {
               this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, err)
               if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
               cleanupTurn()
-              rec.fail(err)
+              rec.fail(err, noAccountFailover)
               return
             }
             const err = new LlmError(
@@ -528,15 +533,15 @@ export class AcpAdapter extends LlmAdapter {
               code: hiddenFailure.code,
             })
             cleanupTurn()
-            rec.fail(err)
+            rec.fail(err, noAccountFailover)
             return
           }
           if (pendingSystemHash) this.deps.pool.recordAppliedSystemHash(session, pendingSystemHash)
-          if (!cancelled) this.deps.pool.reportAccountSuccess(session.accountId, targetModel)
+          if (reason.kind === 'stop') this.deps.pool.reportAccountSuccess(session.accountId, targetModel)
           this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: !cancelled })
           // Release active turn slot synchronously BEFORE waking consumers to prevent next-turn race.
           cleanupTurn()
-          rec.finish(res.stopReason, res.usage)
+          rec.finish(res.stopReason, res.usage, reason)
         })
         .catch((err: unknown) => {
           if (err instanceof SessionPolicyChangedError) {
@@ -879,7 +884,7 @@ export class AcpAdapter extends LlmAdapter {
         rec.releaseRecording()
         const closed = closeOpenBlock()
         if (closed) yield closed
-        yield { type: 'finish', reason: { kind: 'stop' } }
+        yield { type: 'finish', reason: rec.finishReason('unknown') }
         return
       }
 
@@ -928,7 +933,7 @@ export class AcpAdapter extends LlmAdapter {
         if (closed) yield closed
         const priorUsageCount = rec.consumedSpanUsageCount
         const spanUsage = await takeSpanUsage(rec, FINAL_USAGE_RETRIES, signal)
-        const aborted = signal?.aborted || rec.isCancelled || rec.isReleased || item.stopReason === 'cancelled'
+        const reason = signal?.aborted || rec.isCancelled || rec.isReleased ? rec.finishReason('cancelled') : item.reason
         let usage: TokenUsage | undefined
         if (spanUsage) {
           // agy's transcript.jsonl PLANNER_RESPONSE currently omits thinking_tokens.
@@ -944,14 +949,14 @@ export class AcpAdapter extends LlmAdapter {
               ? { ...spanUsage, reasoningTokens: thought }
               : spanUsage
           usage = callUsageToTokenUsage(enriched)
-        } else if (!rec.hasUsageSource && (item.usage || !aborted)) {
+        } else if (!rec.hasUsageSource && (item.usage || reason.kind === 'stop')) {
           // Preserve the occupancy-only fallback for completed prompts, not cancelled prompts without usage.
           usage = mapContextUsage(item.usage, rec.contextUsed)
         }
         rec.cursor = Math.max(rec.cursor, idx + 1)
         const pending = rec.undeliveredMidTurnMessages()
         const launch = this.recordingSessions.get(rec)
-        if (!aborted && pending.length && launch) {
+        if (reason.kind === 'stop' && pending.length && launch) {
           // The producer drops pool.active before publishing done. Begin on the very same
           // persistent session; never recreate it or replay the preceding prompt or tools.
           try {
@@ -987,9 +992,7 @@ export class AcpAdapter extends LlmAdapter {
         }
         rec.releaseRecording()
         if (usage) yield { type: 'usage', usage }
-        yield { type: 'finish', reason: aborted
-          ? { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } }
-          : { kind: 'stop' } }
+        yield { type: 'finish', reason }
         return
       }
 

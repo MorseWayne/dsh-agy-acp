@@ -46,6 +46,7 @@ import {
   parseSearchOutputData,
   parseWebSourcesArray,
   parseWebSourcesFromText,
+  structuredTerminalExitCode,
   TERMINAL_TOOL_NAMES,
   WEB_FETCH_TOOL_NAMES,
   WEB_SEARCH_TOOL_NAMES,
@@ -613,14 +614,6 @@ function formatToolOutput(update: Pick<MergedToolCall, 'content' | 'rawOutput'>)
   return '(no output)'
 }
 
-function extractExitCode(update: Pick<MergedToolCall, 'rawOutput'>, outputText: string, isExecute: boolean): number | undefined {
-  const raw = asRecord(update.rawOutput)
-  const code = firstNumber(raw, ['exit_code', 'exitCode', 'code'])
-  if (code !== undefined && Number.isInteger(code)) return code
-  if (isExecute) return extractExitCodeFromText(outputText)
-  return undefined
-}
-
 function extractSignal(update: Pick<MergedToolCall, 'rawOutput'>): string | undefined {
   const raw = asRecord(update.rawOutput)
   return firstString(raw, ['signal'])
@@ -751,22 +744,18 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
       if (rec?.owner && rec.owner !== exec.agent?.session.id) {
         throw new Error('ACP recording belongs to another DSH session')
       }
-      if (!rec) {
-        return {
-          output: `[agy_acp_tool] recorded tool result unavailable (run=${args.run}, step=${args.step})`,
-          isError: false,
-        }
-      }
+      const unknownResult = 'Tool result unknown: no final execution receipt is available. Verify the actual effects before retrying.'
+      if (!rec) return { output: unknownResult, isError: true }
 
       const key = args.toolCallId ?? args.step
       const completion = await rec.waitForToolCompletion(key, exec.signal)
       const merged = completion.tool
 
-      if (completion.aborted) {
+      if (completion.aborted && !merged?.settled) {
         const compactInput = merged ? compactDisplayInput(merged.rawInput ?? merged.args) : undefined
         const locations = merged ? normalizeLocations(merged.locations) : undefined
         return {
-          output: 'Tool execution aborted by caller',
+          output: `Aborted waiting for tool completion. ${unknownResult}`,
           isError: true,
           ...(merged?.name ? { tool: merged.name } : {}),
           ...(merged?.title ? { title: merged.title } : {}),
@@ -776,20 +765,17 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
         }
       }
 
-      if (!merged) {
-        return {
-          output: completion.runError ?? `[agy_acp_tool] recorded tool result unavailable (run=${args.run}, step=${args.step})`,
-          isError: Boolean(completion.runError),
-        }
+      if (!merged?.settled) return {
+        output: completion.runError ? `${unknownResult}\n${completion.runError}` : unknownResult,
+        isError: true,
       }
 
       const kind = classifyToolKind(merged.name ?? args.tool, merged.kind ?? args.kind)
-      const output = !merged.settled && completion.runError ? completion.runError : formatToolOutput(merged)
-      const exitCode = extractExitCode(merged, output, kind === 'execute')
+      const output = formatToolOutput(merged)
+      const exitCode = structuredTerminalExitCode(merged) ?? (kind === 'execute' ? extractExitCodeFromText(output) : undefined)
       const signal = extractSignal(merged)
       const isError =
         merged.status === 'failed' ||
-        Boolean(completion.runError && !merged.settled) ||
         (exitCode !== undefined && exitCode !== 0)
       const compactInput = compactDisplayInput(merged.rawInput ?? merged.args)
       const locations = normalizeLocations(merged.locations)

@@ -140,7 +140,7 @@ export interface ConfigPanelProps {
   operation: Operation
   refreshingModels: boolean
   setOperation: (op: Operation) => void
-  onRefreshModels: () => void
+  onRefreshModels?: () => void
   onResetSessions: (target: SessionResetTarget) => void
   applyStatus: (next: StatusSnapshot) => void
   onDirtyChange?: (dirty: boolean) => void
@@ -510,7 +510,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
           'button',
           {
             type: 'button',
-            disabled: refreshingModels || busy,
+            disabled: !onRefreshModels || refreshingModels || busy,
             onClick: onRefreshModels,
             className: 'agy-acp-btn agy-acp-btn--sm',
           },
@@ -522,7 +522,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
         ? h(
             'p',
             { className: 'agy-acp-muted', style: { margin: '0 0 10px' } },
-            '模型目录为空。可点击「刷新模型目录」探测；也可留空使用 ACP 默认模型。',
+            onRefreshModels ? '模型目录为空。可点击「刷新模型目录」探测；也可留空使用 ACP 默认模型。' : '添加或启用账号后，即可刷新模型目录。',
           )
         : null,
 

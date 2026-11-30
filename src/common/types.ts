@@ -17,7 +17,7 @@ export interface ModelAccountRoutingConfig {
   models?: Record<string, AccountRouteRule>
 }
 
-export type AccountSource = 'default' | 'host' | 'managed'
+export type AccountSource = 'host' | 'managed'
 
 export type AccountAuthStatus = 'logged_in' | 'not_logged_in' | 'unknown'
 
@@ -35,6 +35,8 @@ export interface AccountAuthMetadata {
 }
 
 export interface ManagedAccountRecord extends AccountAuthMetadata {
+  /** Unfinished, default-parameter manual onboarding; cleared on credential takeover. */
+  pendingManualAdd?: true
   authStatus?: AccountAuthStatus
   email?: string
   id: string
@@ -55,7 +57,7 @@ export interface AccountProfileConfig extends AccountAuthMetadata {
   homeDir?: string
   /** Optional extra environment variables for this account. */
   env?: Record<string, string>
-  /** Origin of this account entry (host config, console-managed, or machine default). */
+  /** Origin of the explicitly configured or console-managed account. */
   source?: AccountSource
   /** Optional explicit proxy URL configured on a managed account. */
   proxyUrl?: string
@@ -109,6 +111,7 @@ export interface AccountEgressSnapshot {
 }
 
 export interface AccountHealthSnapshot extends AccountAuthMetadata {
+  /** Email supplied by the account profile, when available. */
   email?: string
   isPreferred?: boolean
   isEffectiveActive?: boolean
@@ -174,6 +177,8 @@ export interface EnvironmentSnapshot {
   lastCheck?: EnvironmentCheckReport
 }
 
+export type LoginTerminalKey = 'up' | 'down' | 'enter'
+
 export interface AccountLoginSessionSnapshot {
   loginId: string
   accountId: string
@@ -183,7 +188,9 @@ export interface AccountLoginSessionSnapshot {
   /** Redacted proxy URL used for this login session, when specified. */
   proxyDisplay?: string
   authMethod?: AccountAuthMethod
-  state: 'starting' | 'awaiting_code' | 'exchanging' | 'awaiting_subscription' | 'awaiting_project' | 'awaiting_self_assign' | 'verifying' | 'succeeded' | 'failed' | 'cancelled'
+  /** Private capability response only; never include this view in status/events. */
+  terminal?: { rows: string[]; keys: LoginTerminalKey[] }
+  state: 'starting' | 'awaiting_terminal' | 'awaiting_code' | 'exchanging' | 'awaiting_subscription' | 'awaiting_project' | 'awaiting_self_assign' | 'verifying' | 'succeeded' | 'failed' | 'cancelled'
   stepVersion?: number
   subscriptions?: Array<{ id: string; label: string; projectId?: string; location?: string; detail?: string }>
   canEnterProjectManually?: boolean
@@ -338,6 +345,8 @@ export interface UsageCounter extends UsageTotals {
 }
 
 export interface AccountUsageEntry {
+  /** Legacy aggregate with no provable live owner; never join to a current account by ID. */
+  historical?: boolean
   accountId: string
   accountLabel?: string
   totals: UsageCounter
@@ -359,6 +368,8 @@ export interface AccountUsageSnapshot extends Record<AccountUsageWindowKey, Acco
 
 export interface StatusSnapshot {
   providerId: string
+  /** Node platform of the DSH host, not the browser's platform. */
+  serverPlatform?: string
   enabled: boolean
   connected: boolean
   agentName: string | null
@@ -401,11 +412,7 @@ export interface StatusSnapshot {
   updatedAt: number
 }
 
-/**
- * Extension seam for Phase 3 multi-account pooling.
- * Phase 1/2 uses SingleAccountProvider (current machine login);
- * Phase 3 uses MultiAccountPool with sandbox HOME, proxies, quota buckets, and failover.
- */
+/** A lease belongs to one explicitly configured or managed account. */
 export interface AccountLease {
   accountId: string
   env?: NodeJS.ProcessEnv
@@ -426,7 +433,8 @@ export interface AccountProvider {
   isStrictModelRoute?(model: string): boolean
   setPreferredAccount?(accountId: string | null): void
   getPreferredAccountId?(): string | null
-  acquire(sessionKey: string, model: string, excludeAccountIds?: ReadonlySet<string>): Promise<AccountLease>
+  /** `undefined` is a model-independent menu discovery. Actual requests (including an empty CLI default) use a string. */
+  acquire(sessionKey: string, model: string | undefined, excludeAccountIds?: ReadonlySet<string>): Promise<AccountLease>
   reportSuccess?(accountId: string, model: string): void
   reportFailure?(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void
   /** Record that an account completed a verified upstream operation without altering cooldowns. */
@@ -443,7 +451,9 @@ export interface AccountProvider {
   getAccountEnv?(accountId: string): NodeJS.ProcessEnv | undefined
   markGeoBlocked?(accountId: string, untilMs: number, reason?: string): void
   clearGeoBlock?(accountId?: string): void
-  getHealthSnapshots?(): AccountHealthSnapshot[]
+  /** Cheap routing roster; optional for providers whose health snapshots are already inexpensive. */
+  getAccountStates?(): ReadonlyArray<Pick<AccountHealthSnapshot, 'id' | 'enabled'>>
+  getHealthSnapshots(): AccountHealthSnapshot[]
   clearCooldown?(accountId?: string): void
   dispose?(): void
 }

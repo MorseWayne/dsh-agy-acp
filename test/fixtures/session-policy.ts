@@ -1,3 +1,4 @@
+import { MultiAccountPool } from '../../src/runtime/account-pool.ts'
 import { EgressGuard } from '../../src/runtime/egress-guard.ts'
 import type { SessionPolicy } from '../../src/runtime/permission-manager.ts'
 
@@ -15,6 +16,13 @@ export function createOfflineEgressGuard(): EgressGuard {
       probeSource: 'offline-fixture',
     }),
   })
+}
+
+export const FIXTURE_ACCOUNT_ID = 'fixture'
+
+/** Opt in to a configured account when testing a feature unrelated to account setup. */
+export function createFixtureAccountProvider(env?: Record<string, string>): MultiAccountPool {
+  return new MultiAccountPool({ accounts: [{ id: FIXTURE_ACCOUNT_ID, source: 'host', env }] })
 }
 
 // Only used with the mock ACP subprocess, never for a real provider launch.

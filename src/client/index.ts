@@ -185,7 +185,7 @@ function renderConnectionPill(
       ? '插件已停用'
       : connected
         ? `ACP 已连接 · ${[status.agentName, status.agentVersion, status.tierName].filter(Boolean).join(' · ') || 'agy acp'}`
-        : 'ACP 待机（首轮对话自动建连）'
+        : status.accounts.some(a => a.enabled) ? 'ACP 待机（首轮对话自动建连）' : '等待添加或启用账号'
   return h(
     'span',
     { className: 'agy-acp-pill' },
@@ -265,6 +265,7 @@ export function SettingsView({
   const notice = snapshotNotice({ status, stream })
   const sessions = status.sessions
   const accounts = status.accounts
+  const canRefreshModels = accounts.some(account => account.enabled)
   const attentionCount = accounts.filter(a => accountAttention(a, status.updatedAt)).length
 
   return h(
@@ -297,6 +298,12 @@ export function SettingsView({
       onOpenAccounts: () => setPanel('accounts'),
     }),
 
+    !notice && status.enabled && !accounts.length && panel !== 'accounts'
+      ? h('div', { className: 'agy-acp-notice', role: 'status' },
+          h('span', null, '尚未添加账号。添加账号后才能使用 Antigravity 模型。'),
+          h('button', { type: 'button', className: 'agy-acp-btn agy-acp-btn--sm', onClick: () => setPanel('accounts') }, '前往添加账号'))
+      : null,
+
     // Diagnostic error banner (from Phase 2 sanitized lastError)
     status.lastError
       ? h(
@@ -312,7 +319,7 @@ export function SettingsView({
             'button',
             {
               type: 'button',
-              disabled: refreshingModels || busy,
+              disabled: !canRefreshModels || refreshingModels || busy,
               onClick: () => void handleRefreshModels(),
               className: 'agy-acp-btn agy-acp-btn--sm',
             },
@@ -370,11 +377,12 @@ export function SettingsView({
             models: stableModels,
             modelAccountRouting: stableConfig?.modelAccountRouting,
             refreshingModels,
-            onRefreshModels: handleRefreshModels,
+            onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
             preferredAccountId: status.preferredAccountId,
             geoFenceMode: status.config?.geoFenceMode,
             agyFound: status.environment?.agyFound ?? true,
             activeLogin: status.activeLogin,
+            serverPlatform: status.serverPlatform,
             applyStatus,
           })
         : stableConfig
@@ -388,7 +396,7 @@ export function SettingsView({
               operation,
               refreshingModels,
               setOperation,
-              onRefreshModels: () => void handleRefreshModels(),
+              onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
               onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
               applyStatus,
               onDirtyChange: setConfigDirty,

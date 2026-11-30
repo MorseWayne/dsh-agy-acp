@@ -17,7 +17,7 @@ import { mergeModelCatalog, modelCatalog, type ModelCatalog } from '../src/runti
 import { policyKey } from '../src/runtime/permission-manager.ts'
 import { SessionIndex } from '../src/runtime/session-index.ts'
 import { AcpSessionPool, type ManagedAcpSession } from '../src/runtime/session-pool.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 
 function selector(id: string, category: string, currentValue: string, ids: string[]): AcpConfigOption {
   return { id, category, name: category, type: 'select', currentValue, options: [{ groupId: 'group', name: 'Group', options: ids.map(value => ({ value, name: value })) }] }
@@ -119,10 +119,10 @@ function createCatalogHarness(t: TestContext, options: {
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     sessionIndex = new SessionIndex({ filePath: join(dir, 'sessions.json') })
     sessionIndex.upsert({ dshSessionKey: key, acpSessionId: full.sessionId,
-      accountId: 'default', cwd, policyFingerprint: policyKey(fakeHost.readPolicy(key)) })
+      accountId: FIXTURE_ACCOUNT_ID, cwd, policyFingerprint: policyKey(fakeHost.readPolicy(key)) })
   }
   const pool = new AcpSessionPool({
-    ...fakeHost, getConfig: resolveConfig, resolveBin: () => process.execPath, sessionIndex,
+    ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: resolveConfig, resolveBin: () => process.execPath, sessionIndex,
     async prepareArgv(_argv, policy) {
       if (policy.sessionId === '__catalog__') probeLaunches.push(policy.sessionId)
       return [process.execPath, fileURLToPath(new URL('./fixtures/catalog-peer.mjs', import.meta.url)),

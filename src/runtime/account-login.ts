@@ -22,6 +22,7 @@ export interface StartAccountLoginParams {
   gcpProjectId?: string
   gcpLocation?: string
   isEnterpriseReady?: () => boolean
+  getEnterpriseBinding?: () => {gcpProjectId?: string; gcpLocation?: string} | undefined
   watchEnterpriseReady?: (onChange: () => void) => () => void
   accountId: string
   accountLabel: string
@@ -193,10 +194,10 @@ export class AccountLoginManager extends EventEmitter {
     if (params.authMethod === 'oauth-business') {
       if (!params.env?.HOME || !params.env.SSH_CONNECTION) { cleanupOnce(); throw new AccountLoginError('企业登录必须使用隔离 HOME',400) }
       let child: ChildProcess
-      try { child = (this.opts.spawnEnterprisePtyFn ?? spawnEnterprisePty)(params.bin, { cwd:params.cwd, env:childEnv }) }
+      try { child = (this.opts.spawnEnterprisePtyFn ?? spawnEnterprisePty)(params.bin, { cwd:params.cwd, env:{ ...childEnv, TERM:'xterm-256color' } }) }
       catch { cleanupOnce(); throw new AccountLoginError('无法启动企业终端，请使用隔离终端登录',503) }
       const wizard = new EnterpriseWizard({ child, snapshot, now:this.now, startMs:this.startTimeoutMs, idleMs:this.idleExpiryMs,
-        exchangeMs:this.exchangeTimeoutMs, codeSubmitDelayMs:this.opts.codeSubmitDelayMs, watchReady:params.watchEnterpriseReady, ready: params.isEnterpriseReady ?? (() => false), cleanup:cleanupOnce,
+        exchangeMs:this.exchangeTimeoutMs, codeSubmitDelayMs:this.opts.codeSubmitDelayMs, watchReady:params.watchEnterpriseReady, binding:params.getEnterpriseBinding, ready: params.isEnterpriseReady ?? (() => false), cleanup:cleanupOnce,
         changed: () => {
           if (this.enterprise?.snapshot === snapshot && ['succeeded','cancelled','failed'].includes(snapshot.state)) {
             this.last = structuredClone(snapshot); this.enterprise = undefined
@@ -205,8 +206,10 @@ export class AccountLoginManager extends EventEmitter {
         },
         commit: async () => {
           const rec = await params.onBeforeSuccess?.({outputLog:'',gcpProjectId:snapshot.gcpProjectId,gcpLocation:snapshot.gcpLocation})
+          if (cleanedOrCommitted || this.enterprise?.snapshot !== snapshot) return // dismissed during online verification
           if (rec) { snapshot.accountId = rec.accountId; snapshot.accountLabel = rec.accountLabel }
-          markCommitted(); await this.opts.onLoginSuccess?.(snapshot.accountId)
+          markCommitted()
+          try { await this.opts.onLoginSuccess?.(snapshot.accountId) } catch { /* committed; notification is best effort */ }
         },
       })
       this.enterprise = { wizard, snapshot }; this.emit('change')
@@ -374,14 +377,15 @@ export class AccountLoginManager extends EventEmitter {
     }
   }
 
-  async submitCode(loginId: string, rawCode: string): Promise<AccountLoginSessionSnapshot> {
+  async submitCode(loginId: string, rawCode: string, stepVersion?: number): Promise<AccountLoginSessionSnapshot> {
     const codeChecked = validateLoginCodeInput(rawCode)
     if (!codeChecked.ok) {
       throw new AccountLoginError(codeChecked.error, 400)
     }
     if (this.enterprise?.snapshot.loginId === loginId) {
       if (this.enterprise.snapshot.state !== 'awaiting_code') throw new AccountLoginError('当前阶段不接受授权码',409)
-      return await this.enterprise.wizard.code(codeChecked.value)
+      try { return await this.enterprise.wizard.code(codeChecked.value,stepVersion) }
+      catch { throw new AccountLoginError('授权码输入画面或版本已变化，请重新查询登录状态',409) }
     }
     const handle = this.active
     if (!handle || handle.snapshot.loginId !== loginId) {

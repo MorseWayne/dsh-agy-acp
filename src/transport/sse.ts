@@ -25,6 +25,8 @@ export interface ConnectionLike {
   requestRejection(request: { readonly headers: IncomingMessage['headers'] }): 401 | 403 | undefined
 }
 
+export const ENTERPRISE_WEB_LOGIN_DISABLED = '企业账号不支持网页登录，请使用宿主终端登录后刷新验证'
+
 interface LoginInput { accountId?:string; authMethod?:AccountAuthMethod; label?:string; proxyUrl?:string; gcpProjectId?:string; gcpLocation?:string }
 function loginInput(body:Record<string,unknown>): LoginInput {
   const {authMethod, accountId} = body
@@ -51,12 +53,11 @@ export interface AcpRoutesOptions {
   selectAccount?: (accountId: string | null) => Promise<void> | void
   removeAccount?: (accountId: string, opts?: { purgeData?: boolean }) => Promise<void>
   getPrivateLogin?: (loginId:string) => AccountLoginSessionSnapshot | null
-  submitLoginStep?: (loginId:string, body:Record<string,unknown>) => Promise<AccountLoginSessionSnapshot>
   prepareManualLogin?: (input: LoginInput) => {accountId:string; manualCommand:string}
-  refreshAuth?: (accountId:string) => Promise<void>
+  refreshAuth?: (accountId:string, source?: 'current') => Promise<void>
   startAccountLogin?: (input: LoginInput) => Promise<AccountLoginSessionSnapshot>
-  submitAccountLoginCode?: (loginId: string, code: string) => Promise<AccountLoginSessionSnapshot>
-  cancelAccountLogin?: (loginId?: string) => void
+  submitAccountLoginCode?: (loginId: string, code: string, stepVersion?: number) => Promise<AccountLoginSessionSnapshot>
+  cancelAccountLogin?: (loginId: string) => void
 }
 
 export interface ExactRouteSpec {
@@ -656,7 +657,9 @@ export function registerAcpRoutes(
       return
     }
     try {
-      const login = await opts.startAccountLogin(loginInput(body))
+      const input = loginInput(body)
+      if (input.authMethod === 'oauth-business') throw new AccountLoginError(ENTERPRISE_WEB_LOGIN_DISABLED, 409)
+      const login = await opts.startAccountLogin(input)
       sendJson(res, 200, { ok: true, login, status: pool.getStatus() })
     } catch (err) {
       const status =
@@ -694,7 +697,11 @@ export function registerAcpRoutes(
       return
     }
     try {
-      const login = await opts.submitAccountLoginCode(body.loginId.trim(), body.code)
+      const version = body.stepVersion
+      if (version !== undefined && (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0)) {
+        throw new AccountLoginError('无效的登录步骤版本', 400)
+      }
+      const login = await opts.submitAccountLoginCode(body.loginId.trim(), body.code, version)
       sendJson(res, 200, { ok: true, login, status: pool.getStatus() })
     } catch (err) {
       const status = err instanceof AccountLoginError ? err.status : 502
@@ -716,14 +723,13 @@ export function registerAcpRoutes(
     try {
       const body = await readJsonBody(req)
       let result = {}
-      if (endpoint === 'login/step' && opts?.submitLoginStep) {
-        if (typeof body.loginId !== 'string' || !body.loginId || !Number.isSafeInteger(body.stepVersion)) throw new AccountLoginError('缺少登录会话或步骤版本')
-        result = {login: await opts.submitLoginStep(body.loginId,body)}
-      } else if (endpoint === 'manual-login/prepare' && opts?.prepareManualLogin) {
+      if (endpoint === 'login/step') throw new AccountLoginError(ENTERPRISE_WEB_LOGIN_DISABLED, 410)
+      if (endpoint === 'manual-login/prepare' && opts?.prepareManualLogin) {
         result = opts.prepareManualLogin(loginInput(body))
       } else if (endpoint === 'refresh-auth' && opts?.refreshAuth) {
         if (typeof body.accountId !== 'string' || !ACCOUNT_ID_RE.test(body.accountId)) throw new AccountLoginError('账号 ID 无效')
-        await opts.refreshAuth(body.accountId)
+        if (body.source !== undefined && body.source !== 'current') throw new AccountLoginError('无效的认证刷新来源')
+        await opts.refreshAuth(body.accountId,body.source)
       } else { sendJson(res,501,{error:'此环境不支持该操作'}); return }
       sendJson(res,200,{ok:true,...result,status:pool.getStatus()})
     } catch (err) {
@@ -743,6 +749,10 @@ export function registerAcpRoutes(
       return
     }
     const loginId = typeof body.loginId === 'string' && body.loginId.trim() ? body.loginId.trim() : undefined
+    if (!loginId) {
+      sendJson(res, 400, { error: '缺少当前窗口的登录会话标识' })
+      return
+    }
     opts?.cancelAccountLogin?.(loginId)
     sendJson(res, 200, { ok: true, status: pool.getStatus() })
   })

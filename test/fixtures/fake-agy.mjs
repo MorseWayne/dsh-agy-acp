@@ -68,7 +68,20 @@ function requestClient(method, params) {
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
 
-rl.on('line', (line) => {
+if (process.argv.includes('--login')) {
+  if (process.env.FAKE_ALLOW_OAUTH_FIXTURE !== '1' || !process.env.HOME || !process.env.SSH_CONNECTION ||
+      !process.env.HOME.includes('/.pending-')) throw new Error('fixture OAuth requires an opted-in, isolated pending HOME')
+  console.log('https://accounts.google.com/o/oauth2/auth?client_id=offline-fixture')
+  rl.once('line', code => {
+    if (code !== 'fixture-login-code') { process.exitCode = 1; rl.close(); return }
+    const cli = join(process.env.HOME, '.gemini', 'antigravity-cli')
+    mkdirSync(cli, { recursive: true, mode: 0o700 })
+    writeFileSync(join(cli, 'antigravity-oauth-token'), JSON.stringify({ token: { access_token: 'fixture-only', id_token_email: 'first@example.test' } }), { mode: 0o600 })
+    console.log('Logged in as first@example.test')
+    rl.close()
+    process.stdin.destroy()
+  })
+} else rl.on('line', (line) => {
   const trimmed = line.trim()
   if (!trimmed) return
   let msg
@@ -328,6 +341,52 @@ async function handleRequest(id, method, params) {
       return
     }
 
+    const terminalCase = /\bACP_TERMINAL_CASE:([\w-]+)/.exec(promptText)?.[1]
+    if (terminalCase) {
+      const sendText = text => sendUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+      const finish = stopReason => send({ jsonrpc: '2.0', id, result: stopReason === undefined ? {} : { stopReason } })
+      if (terminalCase === 'trajectory-unknown') {
+        // No streamed activity: only a trusted local trajectory step can qualify this response.
+        finish('PRIVATE_UNRECOGNIZED_REASON')
+        return
+      }
+      if (terminalCase.startsWith('plain-')) {
+        sendText('partial answer')
+        finish(terminalCase.slice('plain-'.length))
+        return
+      }
+      const toolCall = { sessionUpdate: 'tool_call', toolCallId: 'terminal-fixture-tool', name: 'read_file', kind: 'read' }
+      if (terminalCase === 'pending' || terminalCase === 'denied') {
+        sendUpdate(sessionId, { ...toolCall, status: 'in_progress' })
+        const options = [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'reject' }]
+        const reply = await requestClient('session/request_permission', { sessionId, toolCall, options })
+        const expected = terminalCase === 'denied' ? 'reject' : 'allow'
+        if (reply?.outcome?.optionId !== expected) {
+          send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'unexpected terminal fixture permission' } })
+          return
+        }
+        // No tool completion frame, even when the tool was approved.
+        finish('end_turn')
+        return
+      }
+      if (terminalCase === 'failed' || terminalCase === 'failed-with-answer') {
+        sendText('I will check the fixture.')
+        sendUpdate(sessionId, { ...toolCall, status: 'failed' })
+        if (terminalCase === 'failed-with-answer') sendText('I could not read it; no changes were made.')
+        finish('end_turn')
+        return
+      }
+      if (terminalCase === 'nonzero-exit') {
+        sendUpdate(sessionId, { ...toolCall, name: 'run_command', kind: 'execute', status: 'completed', rawOutput: { exit_code: 1 } })
+        finish('end_turn')
+        return
+      }
+      sendUpdate(sessionId, { ...toolCall, status: 'completed' })
+      if (terminalCase !== 'end_turn') sendText('partial answer')
+      finish(terminalCase === 'unknown' ? 'PRIVATE_UNRECOGNIZED_REASON' : terminalCase === 'missing' ? undefined : terminalCase)
+      return
+    }
+
     if (promptText.startsWith('DSH messages received during this turn')) {
       const messages = JSON.parse(promptText.slice(promptText.indexOf('\n') + 1))
       sendUpdate(sessionId, {
@@ -382,6 +441,34 @@ async function handleRequest(id, method, params) {
           }),
         })
         return await res.json()
+      }
+
+      const deliveryCase = /\bDELEGATE_MCP_TERMINAL_SEND:([\w-]+)/.exec(promptText)?.[1]
+      if (deliveryCase) {
+        const failNative = toolCallId => sendUpdate(sessionId, {
+          sessionUpdate: 'tool_call', toolCallId, name: 'read_file', kind: 'read', status: 'failed',
+        })
+        if (deliveryCase === 'delivered' || deliveryCase === 'other-tool') failNative('before-delivery')
+        if (deliveryCase === 'ordinary-completed') {
+          // The peer's delegated wrapper never reports completion; the actual DSH tool receipt does.
+          sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'delegated-wrapper',
+            name: 'mcp_dsh-tools_ops_glob', kind: 'other', status: 'in_progress' })
+        }
+        const response = ['other-tool', 'ordinary-completed', 'unrelated-wrapper'].includes(deliveryCase)
+          ? await callMcp(1, 'ops_glob', { pattern: ['fixture.txt'] })
+          : await callMcp(1, 'send_message', { agent: 'fixture-recipient', message: 'offline delivery' })
+        if (!response?.result || Boolean(response.result.isError) !== (deliveryCase === 'rejected')) {
+          send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'unexpected terminal fixture receipt' } })
+          return
+        }
+        if (deliveryCase === 'failed-after-delivery') failNative('after-delivery')
+        if (deliveryCase === 'unrelated-wrapper') {
+          // The successful ops_glob receipt cannot stand in for this later, distinct call.
+          sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'later-wrapper',
+            name: 'mcp_dsh-tools_send_message', kind: 'other', status: 'in_progress' })
+        }
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+        return
       }
 
       if (promptText.includes('DELEGATE_MCP_WAIT_AGENT')) {

@@ -3,7 +3,7 @@ import path from 'node:path'
 import { lstatSync, realpathSync } from 'node:fs'
 import os from 'node:os'
 import { AUTO_ACCOUNT_ID, classifyModelFamily, compactModelAccountRouting, equalModelAccountRouting, resolveModelAccountRoute } from '../common/account-routing.ts'
-import { DEFAULT_ACCOUNT_ID, maskProxyUrlForDisplay } from '../common/account-validation.ts'
+import { maskProxyUrlForDisplay } from '../common/account-validation.ts'
 import { isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type {
@@ -24,6 +24,8 @@ import { detectLinuxCaBundle } from './session-cleanup.ts'
 import type { CredentialSlotLeaseManager } from './credential-lease.ts'
 
 export { classifyModelFamily }
+
+export const NO_ENABLED_ACCOUNTS = '没有已启用的 Antigravity 账号。请添加账号或启用已有账号。'
 
 const TOS_VIOLATION_PATTERNS: readonly RegExp[] = [
   /\btos[_ -]?violation\b/i,
@@ -274,7 +276,7 @@ function canonicalPath(dir: string): string {
 /** A proxy or slot lock alone does not identify an agy credential store. Do not invent SSH markers. */
 function quotaUnavailable(profile: AccountProfileConfig, profiles: AccountProfileConfig[]): string | undefined {
   if (profile.enabled === false) return '账号已停用'
-  if (profiles.length === 1 && !profile.homeDir) return undefined // one explicitly ambient profile, like the machine default
+  if (profiles.length === 1 && !profile.homeDir) return undefined // a single explicitly configured host profile
 
   const effectiveHome = (e: NodeJS.ProcessEnv) => (process.platform === 'win32' ? e.USERPROFILE : e.HOME)
   const storePaths = (e: NodeJS.ProcessEnv) => {
@@ -322,9 +324,8 @@ function quotaUnavailable(profile: AccountProfileConfig, profiles: AccountProfil
   }
 
   if (!profile.homeDir) {
-    // Allow the machine default profile to query quota alongside managed/isolated accounts
-    // when every other configured profile is strictly isolated from the ambient HOME & keyring.
-    if (profile.id !== DEFAULT_ACCOUNT_ID) return '多账号查询需要独立的账号 HOME'
+    // An explicitly configured host may use the ambient store only if no other
+    // configured account can share it. The profile's ID confers no privileges.
     const allOthersIsolated = profiles.every(other => other === profile || checkIsolated(other) === undefined)
     return allOthersIsolated ? undefined : '多账号查询需要独立的账号 HOME'
   }
@@ -368,7 +369,8 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
    * cooldowns, and TOS quarantine state for unchanged accounts.
    */
   syncProfiles(nextProfiles: readonly AccountProfileConfig[], notify = true): void {
-    const cloned = nextProfiles.map((p) => ({
+    // Discard obsolete synthetic profiles supplied by older JS callers as well.
+    const cloned = nextProfiles.filter(p => p.source === undefined || p.source === 'host' || p.source === 'managed').map((p) => ({
       ...p,
       ...(p.env ? { env: { ...p.env } } : {}),
     }))
@@ -433,14 +435,15 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   }
 
   shouldSwitchSessionAccount(currentAccountId: string, model: string, exclude?: ReadonlySet<string>): boolean {
-    if (!model.trim()) return false
+    if (!this.isEnabled(currentAccountId)) return true
     const rule = resolveModelAccountRoute(this.modelRouting, model)?.rule
+    if (!model.trim() && !rule) return false
     const now = this.now()
     const family = classifyModelFamily(model)
     const healthy = (id: string) => !this.accountBlock(this.accounts.get(id), family, now, exclude)
     if (rule?.accountId === AUTO_ACCOUNT_ID) return !healthy(currentAccountId)
     const target = rule?.accountId ?? this.preferredAccountId
-    if (!target || target === currentAccountId) return false
+    if (!target || target === currentAccountId) return rule?.fallback === 'strict' && !healthy(currentAccountId)
     return rule?.fallback === 'strict' || healthy(target) || (rule !== undefined && !healthy(currentAccountId))
   }
 
@@ -468,7 +471,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     if (reason) throw new Error(reason)
     const slot = await this.opts.slotManager?.acquire(accountId)
     // A process-global slot can be awaited; validate again against the current filesystem after it is granted.
-    const changed = quotaUnavailable(acc.profile, this.profiles)
+    const changed = this.accounts.get(accountId) !== acc ? '账号已移除' : quotaUnavailable(acc.profile, this.profiles)
     if (changed) { slot?.release(); throw new Error(changed) }
     const env = buildAccountEnv(acc.profile)
     const requiresFileCredentialMode = Boolean(acc.profile.homeDir && env?.SSH_CONNECTION?.trim())
@@ -479,7 +482,10 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
 
   getAccountEnv(accountId: string): NodeJS.ProcessEnv | undefined {
     const acc = this.accounts.get(accountId)
-    return acc ? buildAccountEnv(acc.profile) : undefined
+    // Undefined means inherit the process environment. It is never a safe
+    // representation of a missing/disabled account.
+    if (!acc || acc.profile.enabled === false) throw new Error(`账号“${accountId}”${acc ? '已停用' : '不存在'}`)
+    return buildAccountEnv(acc.profile)
   }
 
   markGeoBlocked(accountId: string, untilMs: number, reason?: string): void {
@@ -539,13 +545,13 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
 
   async acquire(
     sessionKey: string,
-    model: string,
+    model: string | undefined,
     excludeAccountIds?: ReadonlySet<string>,
   ): Promise<AccountLease> {
     const routing = this.modelRouting
-    const rule = resolveModelAccountRoute(routing, model)?.rule
+    const rule = model === undefined ? undefined : resolveModelAccountRoute(routing, model)?.rule
     const targetId = rule ? (rule.accountId === AUTO_ACCOUNT_ID ? null : rule.accountId) : this.preferredAccountId
-    const family = classifyModelFamily(model)
+    const family = classifyModelFamily(model ?? '')
     const now = this.now()
 
     const candidates: InternalAccountState[] = []
@@ -566,6 +572,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     }
 
     if (candidates.length === 0) {
+      if (!this.profiles.some(p => p.enabled !== false)) throw new Error(NO_ENABLED_ACCOUNTS)
       if (tosBlockedCount > 0 && !Number.isFinite(earliestReset)) {
         throw new Error(
           `No healthy accounts available for model family "${family}": ${tosBlockedCount} account(s) quarantined due to TOS violation`,
@@ -696,6 +703,10 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     this.emit('change')
   }
 
+  getAccountStates(): ReadonlyArray<Pick<AccountHealthSnapshot, 'id' | 'enabled'>> {
+    return this.profiles.map(p => ({ id: p.id, enabled: p.enabled !== false }))
+  }
+
   getHealthSnapshots(): AccountHealthSnapshot[] {
     const list: AccountHealthSnapshot[] = []
     const enabled = this.profiles.filter(p => p.enabled !== false)
@@ -710,7 +721,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
           consecutiveFailures: st.consecutiveFailures,
         }
       }
-      const source = acc.profile.source ?? (acc.profile.id === DEFAULT_ACCOUNT_ID && !acc.profile.homeDir ? 'default' : 'host')
+      const source = acc.profile.source ?? 'host'
       const rawProxy =
         acc.profile.proxyUrl ||
         acc.profile.env?.HTTPS_PROXY ||
@@ -735,7 +746,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
         ...(proxyDisplay ? { proxyDisplay } : {}),
         ...(rawProxy?.trim() ? { hasProxy: true } : {}),
         editable: source === 'managed',
-        canInteractiveLogin: source === 'managed' || source === 'default' || Boolean(acc.profile.homeDir),
+        canInteractiveLogin: source === 'managed' || Boolean(acc.profile.homeDir),
         quotaRefreshUnavailable: this.quotaRestrictions.get(acc.profile.id),
         ...(acc.tosBlockedAt !== undefined
           ? {

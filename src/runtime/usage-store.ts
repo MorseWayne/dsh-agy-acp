@@ -9,12 +9,17 @@ import type { AccountUsageEntry, AccountUsageSnapshot, AccountUsageWindowSnapsho
 const MAX_BYTES = 2 * 1024 * 1024
 const ZERO = emptyUsageCounter()
 type StoredAccountUsage = Pick<AccountUsageEntry, 'totals' | 'families' | 'lastUsedAt'>
-interface Bucket { accounts: Record<string, StoredAccountUsage> }
+interface Bucket {
+  accounts: Record<string, StoredAccountUsage>
+  /** Old v1 accounts.default has ambiguous provenance. Keep new explicit usage outside the ID namespace. */
+  explicitDefault?: StoredAccountUsage
+}
 interface UsageFile {
   version: 1
   allTime: Bucket
   daily: Record<string, Bucket>
   labels: Record<string, string>
+  explicitDefaultLabel?: string
   updatedAt: number
 }
 interface Attribution { accountId: string; accountLabel?: string; model?: string; now?: number }
@@ -58,24 +63,33 @@ function decodeCounter(raw: unknown): UsageCounter {
   if (counter.totalTokens !== counter.inputTokens + counter.cachedReadTokens + counter.cachedWriteTokens + counter.outputTokens) return malformed()
   return counter
 }
+function decodeRow(row: unknown): StoredAccountUsage {
+  if (!object(row) || !object(row.families) || !(row.lastUsedAt === null || uint(row.lastUsedAt))) return malformed()
+  const families: StoredAccountUsage['families'] = {}
+  for (const [key, value] of Object.entries(row.families)) {
+    if (!MODEL_FAMILY_ORDER.includes(key as ModelFamily)) return malformed()
+    families[key as ModelFamily] = decodeCounter(value)
+  }
+  return { totals: decodeCounter(row.totals), families, lastUsedAt: row.lastUsedAt }
+}
 function decodeBucket(raw: unknown): Bucket {
   if (!object(raw) || !object(raw.accounts)) return malformed()
   const out = bucket()
   for (const [id, row] of Object.entries(raw.accounts)) {
-    if (!id || !object(row) || !object(row.families) || !(row.lastUsedAt === null || uint(row.lastUsedAt))) return malformed()
-    const families: StoredAccountUsage['families'] = {}
-    for (const [key, value] of Object.entries(row.families)) {
-      if (!MODEL_FAMILY_ORDER.includes(key as ModelFamily)) return malformed()
-      families[key as ModelFamily] = decodeCounter(value)
-    }
-    out.accounts[id] = { totals: decodeCounter(row.totals), families, lastUsedAt: row.lastUsedAt }
+    if (!id) return malformed()
+    out.accounts[id] = decodeRow(row)
   }
+  if (raw.explicitDefault !== undefined) out.explicitDefault = decodeRow(raw.explicitDefault)
   return out
 }
 function decode(raw: unknown): UsageFile {
   if (!object(raw) || raw.version !== 1 || !object(raw.daily) || !object(raw.labels) || !uint(raw.updatedAt)) return malformed()
   const file = blank(raw.updatedAt)
   file.allTime = decodeBucket(raw.allTime)
+  if (raw.explicitDefaultLabel !== undefined) {
+    if (typeof raw.explicitDefaultLabel !== 'string') return malformed()
+    file.explicitDefaultLabel = raw.explicitDefaultLabel
+  }
   for (const [day, value] of Object.entries(raw.daily)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || localDateKey(new Date(`${day}T12:00:00`).getTime()) !== day) return malformed()
     file.daily[day] = decodeBucket(value)
@@ -87,8 +101,9 @@ function decode(raw: unknown): UsageFile {
   return file
 }
 
-function mergeRow(bucket: Bucket, id: string, delta: StoredAccountUsage): void {
-  const row = bucket.accounts[id] ??= { totals: emptyUsageCounter(), families: {}, lastUsedAt: null }
+function emptyRow(): StoredAccountUsage { return { totals: emptyUsageCounter(), families: {}, lastUsedAt: null } }
+function mergeRow(bucket: Bucket, id: string | null, delta: StoredAccountUsage): void {
+  const row = id === null ? (bucket.explicitDefault ??= emptyRow()) : (bucket.accounts[id] ??= emptyRow())
   row.totals = addUsageCounters(row.totals, delta.totals)
   for (const family of MODEL_FAMILY_ORDER) {
     const usage = delta.families[family]
@@ -143,10 +158,14 @@ export class UsageStore {
     const now = input.now ?? Date.now()
     const family = classifyModelFamily(input.model ?? '')
     const row = { totals, families: { [family]: totals }, lastUsedAt: now }
-    mergeRow(this.data.allTime, input.accountId, row)
+    const key = input.accountId === 'default' ? null : input.accountId
+    mergeRow(this.data.allTime, key, row)
     const day = localDateKey(now)
-    mergeRow(this.data.daily[day] ??= bucket(), input.accountId, row)
-    if (input.accountLabel) this.data.labels[input.accountId] = input.accountLabel
+    mergeRow(this.data.daily[day] ??= bucket(), key, row)
+    if (input.accountLabel) {
+      if (key === null) this.data.explicitDefaultLabel = input.accountLabel
+      else this.data.labels[key] = input.accountLabel
+    }
     this.data.updatedAt = Math.max(now, this.data.updatedAt)
     this.prune(this.data.updatedAt)
     this.markDirty()
@@ -167,12 +186,19 @@ export class UsageStore {
     const day = localDateKey(now), weekStart = firstDay(now, 7)
     const window = (buckets: Bucket[]): AccountUsageWindowSnapshot => {
       const merged = bucket()
-      for (const b of buckets) for (const [id, row] of Object.entries(b.accounts)) mergeRow(merged, id, row)
+      for (const b of buckets) {
+        for (const [id, row] of Object.entries(b.accounts)) mergeRow(merged, id, row)
+        if (b.explicitDefault) mergeRow(merged, null, b.explicitDefault)
+      }
       let totals = emptyUsageCounter()
-      const accounts = Object.entries(merged.accounts).map(([accountId, row]) => {
+      const accounts: AccountUsageEntry[] = []
+      const add = (accountId: string, row: StoredAccountUsage, label?: string, historical = false) => {
         totals = addUsageCounters(totals, row.totals)
-        return { ...row, accountId, accountLabel: opts.liveLabels?.get(accountId) ?? this.data.labels[accountId] ?? accountId }
-      })
+        const liveLabel = historical ? undefined : opts.liveLabels?.get(accountId)
+        accounts.push({ ...row, accountId, ...(historical ? { historical: true } : {}), accountLabel: liveLabel ?? label ?? accountId })
+      }
+      for (const [id, row] of Object.entries(merged.accounts)) add(id, row, this.data.labels[id], id === 'default')
+      if (merged.explicitDefault) add('default', merged.explicitDefault, this.data.explicitDefaultLabel)
       accounts.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens || b.totals.requests - a.totals.requests ||
         (b.totals.rateLimited - a.totals.rateLimited) + (b.totals.failed - a.totals.failed) ||
         (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0))

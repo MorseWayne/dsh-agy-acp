@@ -10,12 +10,12 @@ import { AcpAdapter } from '../src/provider/adapter.ts'
 import { AcpRunStore } from '../src/provider/run-store.ts'
 import { EgressGuard } from '../src/runtime/egress-guard.ts'
 import { AcpSessionPool, formatCatalogProbeError } from '../src/runtime/session-pool.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 
 test('picker recovers after a cold probe failure; expired reads keep the last catalog without notification loops', async t => {
   let unavailable = true
   let launches = 0
-  const pool = new AcpSessionPool({ ...fakeHost, getConfig: () => resolveConfig(), resolveBin: () => process.execPath,
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => resolveConfig(), resolveBin: () => process.execPath,
     async prepareArgv(_argv, policy) {
       launches++
       assert.equal(policy.mode, 'read-only')
@@ -69,6 +69,7 @@ test('forceRefreshModels emits SSE status on recovery and rejects on failure whi
   const statusEvents: Array<{ lastError: string | null; modelsCount: number }> = []
   const pool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     getConfig: () => resolveConfig(),
     resolveBin: () => process.execPath,
     async prepareArgv() {
@@ -113,6 +114,7 @@ test('catalog probe blocked by HK egress launches zero subprocesses, pauses back
   })
   const pool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     egressGuard: guard,
     getConfig: () => resolveConfig({ geoFenceMode: 'block' }),
     resolveBin: () => process.execPath,
@@ -138,7 +140,7 @@ test('catalog probe blocked by HK egress launches zero subprocesses, pauses back
   // User switches node to US and clicks "检测出口" -> automatically clears error & discovers models
   country = 'US'
   const recovered = once(pool, 'models-updated')
-  await pool.checkAccountEgress('default')
+  await pool.checkAccountEgress(FIXTURE_ACCOUNT_ID)
   await recovered
   assert.equal(launches, 1)
   assert.equal(pool.getStatus().lastError, null)
@@ -150,7 +152,7 @@ test('resolveModel reports cold discovery failures and still resolves verified l
   let unavailable = true
   let launches = 0
   const pool = new AcpSessionPool({
-    ...fakeHost, getConfig: resolveConfig, resolveBin: () => process.execPath,
+    ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: resolveConfig, resolveBin: () => process.execPath,
     async prepareArgv() {
       launches++
       if (unavailable) throw failure
@@ -183,7 +185,7 @@ test('prepareCall aborts its own wait promptly without cancelling a shared catal
   const resume = Promise.withResolvers<void>()
   let launches = 0
   const pool = new AcpSessionPool({
-    ...fakeHost, getConfig: resolveConfig, resolveBin: () => process.execPath,
+    ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: resolveConfig, resolveBin: () => process.execPath,
     async prepareArgv(_argv, _policy, signal) {
       launches++
       entered.resolve()
@@ -216,7 +218,7 @@ test('prepareCall uses verified exact abilities without a new probe, while the m
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
   const pool = new AcpSessionPool({
-    ...fakeHost, getConfig: resolveConfig, resolveBin: () => process.execPath,
+    ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: resolveConfig, resolveBin: () => process.execPath,
     async prepareArgv(_argv, policy) {
       launches.push(policy.sessionId)
       if (policy.sessionId === '__catalog__') {

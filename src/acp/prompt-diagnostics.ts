@@ -10,6 +10,9 @@ export const PROMPT_ACTIVITY_UPDATES: ReadonlySet<string> = new Set([
 
 // Never serialize an update, permission option, tool ID, policy object, or arbitrary peer string.
 const STOP_REASONS = new Set(['end_turn', 'stop', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled', 'aborted', 'error'])
+export function normalizeStopReason(value: unknown): string {
+  return typeof value === 'string' && STOP_REASONS.has(value) ? value : 'unknown'
+}
 const PRESETS = new Set(['read-only', 'workspace-write', 'danger-full-access', 'custom', 'auto'])
 // A syntactically valid slug can itself be a credential, title or filename. Preserve only
 // generated UUIDs/short run IDs and recognized model vocabulary; fingerprint arbitrary labels.
@@ -32,7 +35,7 @@ function chunkChars(update: SessionUpdatePayload): number {
   return c && typeof c === 'object' && 'text' in c && typeof c.text === 'string' ? c.text.length : 0
 }
 
-/** Shared only by one physical prompt and its recording. No references back to the run or payloads. */
+/** One physical prompt. Detach its live permission listener before retaining these counters for late frames. */
 export class PromptDiagnostics {
   textChunks = 0
   textChars = 0
@@ -54,7 +57,9 @@ export class PromptDiagnostics {
   reverseMcpCalls = 0
   responded = false
   readonly runId: string
-  constructor(runId: string) { this.runId = diagnosticId(runId, SHORT_RUN_ID.test(runId)) }
+  constructor(runId: string, public onToolPermission?: (id: string, allowed: boolean) => void) {
+    this.runId = diagnosticId(runId, SHORT_RUN_ID.test(runId))
+  }
 
   // Reuse the recording's existing merged status. A duplicate tool notification is not another call.
   tool(previous: ToolStatus | undefined, next: ToolStatus | undefined): void {
@@ -83,11 +88,16 @@ export class PromptDiagnostics {
   }
 
   permission(req: RequestPermissionParams, { outcome }: RequestPermissionResult): void {
-    if (outcome.outcome === 'cancelled') { this.cancelled++; return }
-    if (typeof req.toolCall?.toolCallId === 'string' && req.toolCall.toolCallId.startsWith('interaction_')) { this.otherSelections++; return }
+    const id = req.toolCall?.toolCallId
+    const interaction = typeof id === 'string' && id.startsWith('interaction_')
+    const record = (allowed: boolean) => {
+      if (!this.responded && !interaction && typeof id === 'string') this.onToolPermission?.(id, allowed)
+    }
+    if (outcome.outcome === 'cancelled') { this.cancelled++; record(false); return }
+    if (interaction) { this.otherSelections++; return }
     const kind = Array.isArray(req.options) ? req.options.find(o => o?.optionId === outcome.optionId)?.kind : undefined
-    if (kind === 'allow_once' || kind === 'allow_always') this.allowed++
-    else if (kind === 'reject_once' || kind === 'reject_always') this.denied++
+    if (kind === 'allow_once' || kind === 'allow_always') { this.allowed++; record(true) }
+    else if (kind === 'reject_once' || kind === 'reject_always') { this.denied++; record(false) }
     else this.otherSelections++ // Non-binary ACP choices are not tool authorizations.
   }
 
@@ -103,7 +113,7 @@ export class PromptDiagnostics {
       accountId: diagnosticId(context.accountId, context.accountId === 'default'), model: diagnosticId(context.model, MODEL.test(context.model)),
       mode: ['workspace-write', 'read-only', 'danger-full-access'].includes(context.mode) ? context.mode : 'other',
       preset: PRESETS.has(context.preset) ? context.preset : 'other', approval: ['ask', 'never'].includes(context.approval) ? context.approval : 'other',
-      stopReason: STOP_REASONS.has(stopReason) ? stopReason : 'unknown', aborted, emptyConclusion,
+      stopReason: normalizeStopReason(stopReason), aborted, emptyConclusion,
       textChunks: this.textChunks, textChars: this.textChars, textCharsSinceTool: this.textCharsSinceTool,
       thoughtChunks: this.thoughtChunks, thoughtChars: this.thoughtChars, nativeTools, completed: this.completed,
       failed: this.failed, unfinished: this.unfinished, reverseMcpCalls: this.reverseMcpCalls,

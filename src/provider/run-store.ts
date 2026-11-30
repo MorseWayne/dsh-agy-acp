@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type { FinishReason } from '@deepseek-ai/dsh-llm'
+import { acpFinishReason, type ToolIssue } from './finish-reason.ts'
 import { boundTailText, copyBoundedText, sanitizeToolPayload } from '../acp/payload-bounds.ts'
 import type { AcpToolCallContentEntry, AcpToolCallUpdate, AcpUsage, SessionUpdatePayload } from '../acp/protocol.ts'
 import { mergeCallUsage, type CallUsage, type CallUsageSource } from '../acp/transcript-usage.ts'
 import { PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
-import { isDshReverseMcpToolCall } from '../runtime/permission-manager.ts'
+import { structuredTerminalExitCode } from '../common/mirror-presentation.ts'
+import { dshReverseMcpToolName, isDshReverseMcpToolCall } from '../runtime/permission-manager.ts'
 
 export interface NormalizedLocation {
   path: string
@@ -23,6 +26,8 @@ export interface MergedToolCall {
   content?: AcpToolCallContentEntry[]
   status: 'pending' | 'in_progress' | 'completed' | 'failed'
   settled: boolean
+  /** Order of the last material change to the tool outcome (not a duplicate frame). */
+  outcomeOrder: number
 }
 
 export interface ToolCompletionResult {
@@ -48,6 +53,8 @@ export interface PendingMcpCall {
   readonly args: Record<string, unknown>
   emitted: boolean
   settled: boolean
+  outcomeOrder: number
+  receipt?: 'success' | 'failed'
   resolve: (result: DelegatedMcpResult) => void
   reject: (err: Error) => void
   cleanupAbort?: () => void
@@ -56,8 +63,8 @@ export interface PendingMcpCall {
 export type RunItem =
   | { kind: 'update'; update: SessionUpdatePayload }
   | { kind: 'mcp-call'; call: PendingMcpCall }
-  | { kind: 'done'; stopReason: string; usage?: AcpUsage }
-  | { kind: 'error'; error: Error }
+  | { kind: 'done'; stopReason: string; reason: FinishReason; usage?: AcpUsage }
+  | { kind: 'error'; error: Error; noAccountFailover?: boolean }
 
 export function normalizeLocations(raw: unknown, maxItems = 32): NormalizedLocation[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined
@@ -74,6 +81,14 @@ export function normalizeLocations(raw: unknown, maxItems = 32): NormalizedLocat
     if (out.length >= maxItems) break
   }
   return out.length > 0 ? out : undefined
+}
+
+function failedReceipt(call: MergedToolCall): boolean {
+  return call.status === 'failed' || (call.status === 'completed' && (structuredTerminalExitCode(call) ?? 0) !== 0)
+}
+
+function recordingToolId(id: string): string {
+  return id.length > 512 ? `long:${createHash('sha256').update(id).digest('hex')}` : copyBoundedText(id)
 }
 
 function toToolCallUpdate(tc: MergedToolCall): AcpToolCallUpdate {
@@ -126,10 +141,60 @@ export class AcpRunRecording {
   cursor = 0
 
   readonly diagnostics: PromptDiagnostics
+  // Compare receipts and substantive answers on the same physical prompt, including across host spans.
+  // A successful send_message can conclude earlier failures, never a later failed operation.
+  private eventOrder = 0
+  private conclusionOrder = 0
+  private denialOrder = 0
+  private readonly unobservedGrants = new Map<string, number>()
   private released = false
   constructor(id?: string, readonly owner?: string, private readonly preEdit?: (tc: AcpToolCallUpdate) => NormalizedLocation[] | undefined) {
     this.id = id ?? randomUUID().slice(0, 12)
-    this.diagnostics = new PromptDiagnostics(this.id)
+    this.diagnostics = new PromptDiagnostics(this.id, (rawId, allowed) => {
+      if (!allowed) { this.denialOrder = ++this.eventOrder; return }
+      const id = recordingToolId(rawId)
+      const call = this.toolCalls.get(id)
+      if (!call) this.unobservedGrants.set(id, ++this.eventOrder)
+      else if (!call.settled) call.outcomeOrder = ++this.eventOrder
+    })
+  }
+
+  private unansweredToolIssue(): ToolIssue | undefined {
+    if (this.denialOrder > this.conclusionOrder) return 'failed'
+    let unknown = false
+    // The gateway doesn't carry ACP IDs. Match its announcement to at most one subsequent
+    // host call of the same tool, in wire order. A receipt from an earlier call cannot cover
+    // a new, abandoned wrapper. Build queues only once at the terminal boundary.
+    const hostCalls = new Map<string, { calls: PendingMcpCall[]; cursor: number }>()
+    if (this.suppressedMcpToolCallIds.size) for (const call of this.mcpCalls.values()) {
+      const queue = hostCalls.get(call.name)
+      if (queue) queue.calls.push(call)
+      else hostCalls.set(call.name, { calls: [call], cursor: 0 })
+    }
+    for (const call of this.toolCalls.values()) {
+      let hostReceipt: PendingMcpCall['receipt']
+      if (this.suppressedMcpToolCallIds.has(call.toolCallId)) {
+        const queue = hostCalls.get(dshReverseMcpToolName(call) ?? '')
+        if (queue) {
+          while (queue.cursor < queue.calls.length && queue.calls[queue.cursor]!.itemIndex < call.step) queue.cursor++
+          hostReceipt = queue.calls[queue.cursor++]?.receipt
+        }
+      }
+      if (call.outcomeOrder <= this.conclusionOrder) continue
+      if (failedReceipt(call)) return 'failed' // includes a gateway failing before delegation
+      if (!call.settled && !hostReceipt) unknown = true
+    }
+    for (const call of this.mcpCalls.values()) {
+      if (call.outcomeOrder <= this.conclusionOrder) continue
+      if (call.receipt === 'failed') return 'failed'
+      if (!call.receipt) unknown = true
+    }
+    for (const order of this.unobservedGrants.values()) if (order > this.conclusionOrder) return 'unknown'
+    return unknown ? 'unknown' : undefined
+  }
+
+  finishReason(stopReason: string): FinishReason {
+    return acpFinishReason(stopReason, stopReason === 'end_turn' || stopReason === 'stop' ? this.unansweredToolIssue() : undefined)
   }
 
   /** Explicitly release only after the adapter consumes (or abandons) the final span. */
@@ -282,7 +347,7 @@ export class AcpRunRecording {
   }
 
   enqueueMcpCall(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<DelegatedMcpResult> {
-    if (this.settled || this.cancelled || this.released) {
+    if (this.diagnostics.responded || this.settled || this.cancelled || this.released) {
       return Promise.reject(new Error('ACP turn is no longer active for delegated MCP call'))
     }
     if (signal?.aborted) {
@@ -301,6 +366,7 @@ export class AcpRunRecording {
         args,
         emitted: false,
         settled: false,
+        outcomeOrder: ++this.eventOrder,
         resolve,
         reject,
       }
@@ -324,10 +390,13 @@ export class AcpRunRecording {
 
   resolveMcpCall(itemIndex: number, result: DelegatedMcpResult): boolean {
     const call = this.mcpCalls.get(itemIndex)
-    if (!call || call.settled) return false
+    if (!call || call.settled || this.diagnostics.responded) return false
     call.settled = true
     call.cleanupAbort?.()
     call.cleanupAbort = undefined
+    call.receipt = result.isError ? 'failed' : 'success'
+    call.outcomeOrder = ++this.eventOrder
+    if (call.receipt === 'success' && call.name === 'send_message') this.conclusionOrder = call.outcomeOrder
     call.resolve(result)
     this.wakeAll()
     return true
@@ -339,6 +408,8 @@ export class AcpRunRecording {
     call.settled = true
     call.cleanupAbort?.()
     call.cleanupAbort = undefined
+    call.receipt = 'failed'
+    call.outcomeOrder = ++this.eventOrder
     call.reject(error)
     this.wakeAll()
     return true
@@ -456,8 +527,11 @@ export class AcpRunRecording {
       return this.items.length - 1
     }
     // A response followed by a notification in the same stdout read can precede our .then().
-    // The client already counted that notification as late. Deliver it as before, not as timely text.
-    if (!this.diagnostics.responded) this.diagnostics.observe(update)
+    // Deliver buffered text/metadata as before, but late frames cannot become completion
+    // evidence, settle an outstanding tool, or launch a new mirror span after the response.
+    const timely = !this.diagnostics.responded
+    if (timely) this.diagnostics.observe(update)
+    else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') return this.items.length - 1
     const idx = this.items.length
     let storedUpdate: SessionUpdatePayload = { sessionUpdate: boundTailText(update.sessionUpdate, 128) }
     if (update.sessionUpdate === 'usage_update') {
@@ -469,12 +543,13 @@ export class AcpRunRecording {
       }
     } else if (update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'agent_message_chunk') {
       this.hasModelOutputSinceLastUsage = true
-      if (update.sessionUpdate === 'agent_thought_chunk') {
+      if (timely && update.sessionUpdate === 'agent_thought_chunk') {
         this.sawThoughtOrTool = true
       }
       const c = update.content
       if (c && typeof c === 'object' && 'text' in c && typeof c.text === 'string') {
-        if (update.sessionUpdate === 'agent_message_chunk' && !this.inlineMessageOverflow) {
+        if (timely && update.sessionUpdate === 'agent_message_chunk' && /\S/u.test(c.text)) this.conclusionOrder = ++this.eventOrder
+        if (timely && update.sessionUpdate === 'agent_message_chunk' && !this.inlineMessageOverflow) {
           if (this.inlineMessageAcc.length + c.text.length > 1024) {
             this.inlineMessageOverflow = true
             this.inlineMessageAcc = ''
@@ -490,8 +565,8 @@ export class AcpRunRecording {
       this.sawThoughtOrTool = true
       const rawTc = update as AcpToolCallUpdate
       const id = rawTc.toolCallId
-      const toolCallId = typeof id !== 'string' || !id.length ? `step:${idx}` :
-        id.length > 512 ? `long:${createHash('sha256').update(id).digest('hex')}` : copyBoundedText(id)
+      const toolCallId = typeof id === 'string' && id.length ? recordingToolId(id) : `step:${idx}`
+      this.unobservedGrants.delete(toolCallId)
       // Whitelist protocol fields, never spread a raw peer frame. Dropped values stay dropped.
       const tc: AcpToolCallUpdate = { sessionUpdate: rawTc.sessionUpdate, toolCallId }
       if (typeof rawTc.name === 'string') tc.name = boundTailText(rawTc.name, 256)
@@ -513,6 +588,7 @@ export class AcpRunRecording {
       this.stepToToolCallId.set(idx, toolCallId)
 
       let merged = this.toolCalls.get(toolCallId)
+      const wasFailed = merged && failedReceipt(merged)
       const previous = this.suppressedMcpToolCallIds.has(toolCallId) ? undefined : merged?.status
       if (!merged) {
         const initialStatus = tc.status ?? 'in_progress'
@@ -521,6 +597,7 @@ export class AcpRunRecording {
           step: idx,
           status: initialStatus,
           settled: initialStatus === 'completed' || initialStatus === 'failed',
+          outcomeOrder: ++this.eventOrder,
         }
         this.toolCalls.set(toolCallId, merged)
       }
@@ -547,6 +624,7 @@ export class AcpRunRecording {
       }
 
       if (merged.settled) {
+        if (!wasFailed && failedReceipt(merged)) merged.outcomeOrder = ++this.eventOrder
         const snapshot = toToolCallUpdate(merged)
         this.toolResults.set(merged.step, snapshot)
         this.toolResults.set(idx, snapshot)
@@ -555,7 +633,7 @@ export class AcpRunRecording {
         this.suppressedMcpToolCallIds.add(toolCallId)
         this.deferredNativeToolIds.delete(toolCallId)
       }
-      if (!this.diagnostics.responded) this.diagnostics.tool(previous, this.suppressedMcpToolCallIds.has(toolCallId) ? undefined : merged.status)
+      this.diagnostics.tool(previous, this.suppressedMcpToolCallIds.has(toolCallId) ? undefined : merged.status)
     }
 
     this.items.push({ kind: 'update', update: storedUpdate })
@@ -563,20 +641,24 @@ export class AcpRunRecording {
     return idx
   }
 
-  finish(stopReason: string, usage?: AcpUsage): void {
+  finish(stopReason: string, usage?: AcpUsage, reason = this.finishReason(stopReason)): void {
     if (this.settled) return
     this.settled = true
+    this.diagnostics.onToolPermission = undefined
+    this.unobservedGrants.clear()
     this.failAllPendingMcpCalls(new Error('ACP turn finished before delegated MCP call resolved'))
-    this.items.push({ kind: 'done', stopReason, usage })
+    this.items.push({ kind: 'done', stopReason, usage, reason })
     this.wakeAll()
   }
 
-  fail(error: Error): void {
+  fail(error: Error, noAccountFailover = false): void {
     if (this.settled) return
     this.settled = true
     this.runError = error.message
+    this.diagnostics.onToolPermission = undefined
+    this.unobservedGrants.clear()
     this.failAllPendingMcpCalls(error)
-    this.items.push({ kind: 'error', error })
+    this.items.push({ kind: 'error', error, ...(noAccountFailover ? { noAccountFailover } : {}) })
     this.wakeAll()
   }
 

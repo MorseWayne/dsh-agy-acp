@@ -48,7 +48,7 @@ import {
   type UsageTotals,
 } from '../common/types.ts'
 
-import { isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
+import { MultiAccountPool, NO_ENABLED_ACCOUNTS, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { UsageStore } from './usage-store.ts'
 import {
   AccountQuotaError,
@@ -59,7 +59,7 @@ import {
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
 import { createPrivateProcessTemp } from './session-cleanup.ts'
-import type { SessionIndex } from './session-index.ts'
+import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { defaultEffort, sortedEfforts } from '../common/effort.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { mapUsage } from '../acp/usage.ts'
@@ -114,40 +114,6 @@ export interface AuxiliaryPromptParams {
   signal?: AbortSignal
   timeoutMs?: number
   onUpdate?: (update: SessionUpdatePayload) => void
-}
-
-/** Default single-account provider (current machine login). */
-export class SingleAccountProvider implements AccountProvider {
-  private leases = 0
-  private lastUsedAt: number | null = null
-  constructor(private readonly onChange?: () => void) {}
-
-  async acquire(): Promise<AccountLease> {
-    this.lastUsedAt = Date.now()
-    this.leases++
-    this.onChange?.()
-    let released = false
-    return { accountId: 'default', release: () => {
-      if (released) return
-      released = true
-      this.leases--
-      this.onChange?.()
-    } }
-  }
-
-  async acquireQuotaLease(id: string): Promise<AccountLease> {
-    if (id !== 'default') throw new AccountQuotaError('未知账号', 404)
-    return { accountId: id, release: () => {} }
-  }
-
-  getAccountEnv(): NodeJS.ProcessEnv | undefined {
-    return undefined
-  }
-
-  getHealthSnapshots(): AccountHealthSnapshot[] {
-    return [{ id: 'default', label: '本机默认账号', enabled: true, hasSandboxHome: false,
-      activeLeases: this.leases, lastUsedAt: this.lastUsedAt, families: {}, lastError: null }]
-  }
 }
 
 function emptyUsageTotals(): UsageTotals {
@@ -232,7 +198,10 @@ export class AcpSessionPool extends EventEmitter {
 
   /** Effective process environment bound to this session's account (if isolated). */
   accountEnvFor(session: ManagedAcpSession): NodeJS.ProcessEnv | undefined {
-    return this.sessionEnvs.get(session.dshSessionKey) ?? this.accountProvider.getAccountEnv?.(session.accountId)
+    // Undefined is a legitimate environment only for a still-bound explicit host.
+    if (!this.owns(session)) throw new Error('ACP session no longer belongs to this account')
+    this.assertAccountEnabled(session.accountId)
+    return this.sessionEnvs.get(session.dshSessionKey)
   }
 
   /** Where agy writes this session's per-call transcript, under the account's own HOME. */
@@ -256,13 +225,19 @@ export class AcpSessionPool extends EventEmitter {
 
   constructor(private readonly deps: SessionPoolDeps) {
     super()
-    this.accountProvider = deps.accountProvider ?? new SingleAccountProvider(() => this.emitStatus())
+    this.accountProvider = deps.accountProvider ?? new MultiAccountPool({ accounts: [], modelRouting: deps.getConfig().modelAccountRouting })
     this.usageStore = deps.usageStore ?? new UsageStore({ persist: false })
     this.egressGuard = deps.egressGuard ?? new EgressGuard({ log: deps.log })
     this.sweepTimer = setInterval(() => {
       void this.sweepIdleSessions()
     }, 60_000)
     this.sweepTimer.unref?.()
+  }
+
+  private accountSource(id: string) {
+    const profile = this.accountProvider.getProfile ? this.accountProvider.getProfile(id) :
+      this.accountProvider.getHealthSnapshots().find(a => a.id === id)
+    return profile && (profile.source ?? 'host')
   }
 
   private accountLabel(accountId: string): string {
@@ -287,14 +262,19 @@ export class AcpSessionPool extends EventEmitter {
 
   private async acquireAccountLease(
     sessionKey: string,
-    model: string,
+    model: string | undefined,
     excludeAccountIds?: ReadonlySet<string>,
   ): Promise<AccountLease> {
     try {
+      if (model !== undefined) this.assertModelAccountAvailable(model)
+      else if (this.enabledAccountCount() === 0) throw new Error(NO_ENABLED_ACCOUNTS)
       const started = this.leaseRevision
       const lease = await this.accountProvider.acquire(sessionKey, model, excludeAccountIds)
-      if (this.generation(lease.accountId).revision > started) { lease.release(); throw new Error('Account credentials changed during lease acquisition; retry') }
-      return lease
+      try {
+        this.assertAccountEnabled(lease.accountId)
+        if (this.generation(lease.accountId).revision > started) throw new Error('Account credentials changed during lease acquisition; retry')
+        return lease
+      } catch (err) { lease.release(); throw err }
     } catch (err) {
       if (err instanceof Error && /No healthy accounts available/i.test(err.message)) {
         const geoErr = this.findActiveGeoBlockedError()
@@ -309,6 +289,7 @@ export class AcpSessionPool extends EventEmitter {
     env: NodeJS.ProcessEnv | undefined,
     signal?: AbortSignal,
   ): Promise<void> {
+    this.assertAccountEnabled(accountId)
     const mode = this.deps.getConfig().geoFenceMode
     if (mode === 'off') return
     const prev = this.egressGuard.getSnapshot(accountId, env)
@@ -361,6 +342,7 @@ export class AcpSessionPool extends EventEmitter {
       if (!target) {
         throw new EgressCheckError('未找到该账号', 404)
       }
+      if (!target.enabled) throw new EgressCheckError('账号已停用', 409)
       const snap = await probeOne(accountId)
       anySupported = snap.status === 'supported'
     } else {
@@ -379,6 +361,7 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   recordGeoRejection(accountId: string, env?: NodeJS.ProcessEnv, publishError = true): AccountEgressSnapshot {
+    this.assertAccountEnabled(accountId)
     const resolvedEnv = env ?? this.accountProvider.getAccountEnv?.(accountId)
     const snap = this.egressGuard.recordGeoRejection(accountId, resolvedEnv, () => {
       if (!this.disposed) this.emitStatus()
@@ -424,8 +407,7 @@ export class AcpSessionPool extends EventEmitter {
 
   getAccountHealthSnapshots(): AccountHealthSnapshot[] {
     return (this.accountProvider.getHealthSnapshots?.() ?? []).map(account => {
-      const env = this.accountProvider.getAccountEnv?.(account.id)
-      const egress = this.egressGuard.getSnapshot(account.id, env)
+      const egress = account.enabled ? this.egressGuard.getSnapshot(account.id, this.accountProvider.getAccountEnv?.(account.id)) : undefined
       return {
         ...account,
         ...(egress ? { egress } : {}),
@@ -531,13 +513,14 @@ export class AcpSessionPool extends EventEmitter {
     if (route?.fallback === 'strict') return route.accountId
     // The host adapter interface provides no conversation ID here. A preferred
     // account with automatic fallback is not a reliable account identity.
-    const enabled = this.accountProvider.getHealthSnapshots?.().filter(a => a.enabled)
-    return enabled?.length === 1 ? enabled[0]?.id : undefined
+    const enabled = this.accountStates().filter(a => a.enabled)
+    return enabled.length === 1 ? enabled[0]?.id : undefined
   }
 
   async resolveCallModelCapabilities(model: string, signal?: AbortSignal): Promise<{ capabilities?: CallModelCapabilities } | undefined> {
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('ACP session pool disposed')
+    this.assertModelAccountAvailable(model)
     const accountId = this.callAccountFor(model)
     if (!accountId) return undefined
     const read = (): CallModelCapabilities | undefined => {
@@ -553,8 +536,8 @@ export class AcpSessionPool extends EventEmitter {
     if (observed?.model.efforts.length || (observed && this.accountCatalogs.get(accountId)?.catalog.routes.get(model)?.kind === 'legacy')) {
       return { capabilities: observed }
     }
-    const enabled = this.accountProvider.getHealthSnapshots?.().filter(a => a.enabled)
-    if (enabled?.length === 1 && enabled[0]?.id === accountId && (!this.catalogAccountId || this.catalogAccountId === accountId)) {
+    const enabled = this.accountStates().filter(a => a.enabled)
+    if (!this.isStrictModelRoute(model) && enabled.length === 1 && enabled[0]?.id === accountId && (!this.catalogAccountId || this.catalogAccountId === accountId)) {
       // Cold single-account preparation may share the existing constrained menu probe.
       await this.refreshModels(undefined, signal)
     } else {
@@ -563,6 +546,7 @@ export class AcpSessionPool extends EventEmitter {
       await this.probeCatalog(undefined, this.catalogGeneration, { accountId, model }, runSignal)
     }
     signal?.throwIfAborted()
+    this.assertModelAccountAvailable(model)
     if (this.callAccountFor(model) !== accountId) throw new Error('ACP account routing changed during call preparation; retry the turn')
     return { capabilities: read() }
   }
@@ -641,7 +625,8 @@ export class AcpSessionPool extends EventEmitter {
 
   getStatus(): StatusSnapshot {
     const preferredAccountId = this.accountProvider.getPreferredAccountId?.() ?? null
-    const visibleCatalog = !preferredAccountId || this.catalogAccountId === preferredAccountId
+    const accounts = this.getAccountHealthSnapshots()
+    const visibleCatalog = accounts.some(a => a.enabled && a.id === this.catalogAccountId) && (!preferredAccountId || this.catalogAccountId === preferredAccountId)
     const cfg = this.deps.getConfig()
     const sessions: SessionSummary[] = Array.from(this.sessions.values(), (s) => ({
       dshSessionKey: s.dshSessionKey,
@@ -659,12 +644,11 @@ export class AcpSessionPool extends EventEmitter {
       contextSize: s.contextSize,
       lastActiveAt: s.lastActiveAt,
     }))
-    const accounts = this.getAccountHealthSnapshots()
     const liveLabels = new Map(accounts.map(a => [a.id, a.label]))
     const connected = Array.from(this.clients.values()).some((c) => c.isRunning)
     const mcpBridge = this.deps.getMcpBridgeSnapshot?.()
     const mcpToolCatalog = this.deps.getMcpToolCatalog?.()
-    const capabilities: AcpCapabilitiesSnapshot | undefined = this.initResult
+    const capabilities: AcpCapabilitiesSnapshot | undefined = this.initResult && accounts.some(a => a.enabled)
       ? {
           resumeSession: supportsSessionResume(this.initResult),
           loadSession: supportsSessionLoad(this.initResult),
@@ -677,6 +661,7 @@ export class AcpSessionPool extends EventEmitter {
       : undefined
     return {
       providerId: PROVIDER_ID,
+      serverPlatform: process.platform,
       enabled: cfg.enabled,
       connected,
       agentName: this.initResult?.agentInfo?.name ?? null,
@@ -832,6 +817,7 @@ export class AcpSessionPool extends EventEmitter {
   beginPrompt(session: ManagedAcpSession, signal?: AbortSignal) {
     const key = session.dshSessionKey
     const launchPolicy = this.policy(key)
+    this.assertAccountEnabled(session.accountId)
     if (this.sessions.get(key) !== session || this.active.has(key) || this.policies.get(key) !== policyKey(launchPolicy)) {
       throw new Error('ACP session policy changed or session is busy; retry the turn')
     }
@@ -855,19 +841,21 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   private async newClient(
-    accountId: string,
+    account: string | { pendingEnterpriseBin: string }, // a pending login has no scheduler identity
     policy: FilePolicy,
     env: NodeJS.ProcessEnv | undefined,
     signal: AbortSignal,
     onPermission?: (r: RequestPermissionParams) => Promise<RequestPermissionResult>,
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
   ): Promise<{ client: AcpClient; initResult: InitializeResult }> {
-    const bin = this.deps.resolveBin()
+    if (typeof account === 'string') this.assertAccountEnabled(account)
+    const bin = typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin
     if (!bin) throw new Error('agy binary not found — install Antigravity CLI first')
     // The host owns the writable roots. Never implicitly grant the credential or executable directory.
     const argv = await this.deps.prepareArgv([bin, 'acp'], policy, signal)
     signal.throwIfAborted()
     if (!argv[0] || this.disposed) throw new Error('ACP launch unavailable')
+    if (typeof account === 'string') this.assertAccountEnabled(account)
     let [exe, ...args] = argv
     if (process.platform === 'linux' && this.traceSession === policy.sessionId) {
       this.traceSession = undefined
@@ -878,7 +866,8 @@ export class AcpSessionPool extends EventEmitter {
       exe = '/usr/bin/strace'
       this.deps.log?.(`ACP signal trace for "${policy.sessionId}": ${trace}`)
     }
-    const method = this.accountProvider.getProfile ? this.accountProvider.getProfile(accountId)?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === accountId)?.authMethod
+    const method = typeof account !== 'string' ? 'oauth-business' : this.accountProvider.getProfile
+      ? this.accountProvider.getProfile(account)?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === account)?.authMethod
     const business = method === 'oauth-business'
     const temp = createPrivateProcessTemp(env, { argv })
     const client = new AcpClient({ bin: exe, args, env: temp.env, cwd: policy.workspaceRoot, privateAuthDiagnostics:business,
@@ -892,7 +881,7 @@ export class AcpSessionPool extends EventEmitter {
       const initResult = await client.initialize()
       if (business) await client.authenticate('oauth-business')
       signal.throwIfAborted()
-      this.initResult = initResult
+      if (typeof account === 'string') this.initResult = initResult
       return { client, initResult }
     } catch (err) {
       client.dispose(); signal.throwIfAborted()
@@ -910,6 +899,7 @@ export class AcpSessionPool extends EventEmitter {
     options?: { forceNew?: boolean },
   ): Promise<{ client: AcpClient; session: ManagedAcpSession; created: boolean }> {
     if (this.disposed || this.opening.has(key)) throw new Error('ACP session unavailable or opening')
+    this.assertModelAccountAvailable(model)
     const previous = this.active.get(key)
     if (previous?.controller.signal.aborted) await previous.done
     else if (previous) throw new Error('ACP session already has an active turn')
@@ -925,11 +915,12 @@ export class AcpSessionPool extends EventEmitter {
       !options?.forceNew &&
       existing &&
       current?.isRunning &&
+      this.accountStates().some(a => a.enabled && a.id === existing.accountId) &&
       !exclude?.has(existing.accountId) &&
       !this.accountProvider.shouldSwitchSessionAccount?.(existing.accountId, model, exclude) &&
       this.policies.get(key) === fingerprint
     ) {
-      const existingEnv = this.sessionEnvs.get(key) ?? this.accountProvider.getAccountEnv?.(existing.accountId)
+      const existingEnv = this.accountEnvFor(existing)
       await this.assertEgressAllowed(existing.accountId, existingEnv, this.lifetime.signal)
       if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
       existing.routingModel = model || existing.currentModel
@@ -1015,10 +1006,12 @@ export class AcpSessionPool extends EventEmitter {
       const mcpServers = await this.deps.getMcpServers?.(key, { preferHttp: supportsMcpHttp(launched.initResult) }) ?? []
       opening.signal.throwIfAborted()
 
+      this.assertAccountEnabled(lease.accountId)
       const persisted = !options?.forceNew ? this.deps.sessionIndex?.get(key) : undefined
+      const accountSource = this.accountSource(lease.accountId) ?? 'host'
       const persistedMatches = Boolean(
         persisted &&
-        persisted.accountId === lease.accountId &&
+        matchesBindingAccount(persisted, lease.accountId, accountSource) &&
         persisted.cwd === cwd &&
         persisted.policyFingerprint === fingerprint,
       )
@@ -1143,6 +1136,7 @@ export class AcpSessionPool extends EventEmitter {
         dshSessionKey: key,
         acpSessionId: session.acpSessionId,
         accountId: session.accountId,
+        accountSource,
         cwd: session.cwd,
         policyFingerprint: fingerprint,
         appliedSystemHash: session.appliedSystemHash,
@@ -1174,6 +1168,7 @@ export class AcpSessionPool extends EventEmitter {
     cwd = cwd || cfg.workspaceRoot || process.cwd()
 
     const requestedModel = params.model || cfg.defaultModel || ''
+    this.assertModelAccountAvailable(requestedModel)
     const maxAccounts = this.isStrictModelRoute(requestedModel) ? 1 : this.enabledAccountCount()
     const triedAccounts = new Set<string>()
 
@@ -1338,7 +1333,8 @@ export class AcpSessionPool extends EventEmitter {
           this.recordTurnUsage(result.usage, { ...meta, countRequest: false })
           throw Object.assign(new Error(`${hidden.kind === 'quota' ? 'QUOTA_EXHAUSTED' : hidden.code}: ${hidden.message}`), { resetAt: hidden.resetAt })
         }
-        if (completed) this.reportAccountSuccess(lease.accountId, requestedModel)
+        // A limit/unknown response still consumed a request, but is not a successful completion.
+        if (result.stopReason === 'end_turn' || result.stopReason === 'stop') this.reportAccountSuccess(lease.accountId, requestedModel)
         this.recordTurnUsage(result.usage, { ...meta, countRequest: completed })
         return result
       } catch (err) {
@@ -1455,6 +1451,23 @@ export class AcpSessionPool extends EventEmitter {
   invalidateCatalog(): void {
     this.accountCatalogs.clear()
     this.restartCatalogProbe()
+    this.reconcileMenuAccounts()
+  }
+
+  /** An empty inventory is a valid, stable menu, not a transient discovery failure. */
+  private reconcileMenuAccounts(): boolean {
+    const enabled = this.accountStates().filter(a => a.enabled)
+    if (!enabled.length) {
+      if (this.catalogProbe || this.catalogRetry) this.restartCatalogProbe()
+      this.accountCatalogs.clear()
+      this.lastError = null
+      this.clearDisplayedCatalog()
+      return false
+    }
+    const preferred = this.accountProvider.getPreferredAccountId?.()
+    if (this.catalogAccountId && ((preferred && preferred !== this.catalogAccountId) ||
+      !enabled.some(a => a.id === this.catalogAccountId))) this.clearDisplayedCatalog()
+    return true
   }
 
   private restartCatalogProbe(): void {
@@ -1470,6 +1483,7 @@ export class AcpSessionPool extends EventEmitter {
     if (!this.catalogProbe) {
       const gen = this.catalogGeneration
       const probe = this.probeCatalog(cwd, gen).catch(err => {
+        if (!this.disposed && !this.reconcileMenuAccounts()) return []
         if (this.disposed || gen !== this.catalogGeneration) throw err
         // A failed group is cached by DSH's menu just like a successful group. Retry
         // the constrained discovery, then publish its recovery without requiring a chat turn.
@@ -1502,16 +1516,20 @@ export class AcpSessionPool extends EventEmitter {
 
   async refreshModels(cwd?: string, signal?: AbortSignal): Promise<AcpModelOption[]> {
     signal?.throwIfAborted()
+    if (this.disposed) throw new Error('ACP session pool disposed')
+    if (!this.reconcileMenuAccounts()) return []
     if (this.cachedModels.length > 0 && Date.now() < this.catalogExpiresAt) return this.cachedModels
     const probe = this.runCatalogProbe(cwd)
     // Cancel only this caller's wait: the constrained probe is shared by unrelated callers.
     const aborted = signal ? Promise.withResolvers<never>() : undefined
     const listener = signal && aborted ? addAbortListener(signal, () => aborted.reject(signal.reason)) : undefined
     try {
-      return await (aborted ? Promise.race([probe, aborted.promise]) : probe)
+      await (aborted ? Promise.race([probe, aborted.promise]) : probe)
+      this.reconcileMenuAccounts()
+      return this.cachedModels
     } catch (err) {
       signal?.throwIfAborted()
-      if (!this.disposed && this.cachedModels.length > 0) {
+      if (!this.disposed && (!this.reconcileMenuAccounts() || this.cachedModels.length > 0)) {
         return this.cachedModels
       }
       throw err
@@ -1523,7 +1541,10 @@ export class AcpSessionPool extends EventEmitter {
   async forceRefreshModels(cwd?: string): Promise<AcpModelOption[]> {
     if (this.disposed) throw new Error('ACP session pool disposed')
     this.restartCatalogProbe()
-    return await this.runCatalogProbe(cwd)
+    if (!this.reconcileMenuAccounts()) return []
+    await this.runCatalogProbe(cwd)
+    this.reconcileMenuAccounts()
+    return this.cachedModels
   }
 
   // Only the child which just created this disposable session may retire it. If the peer
@@ -1535,6 +1556,59 @@ export class AcpSessionPool extends EventEmitter {
     const method = capability === true || (capability && typeof capability === 'object' && !Array.isArray(capability))
       ? 'session/delete' : 'session/close'
     await client.request(method, { sessionId: id }, 1_000).catch(() => {})
+  }
+
+  /** Run the same confined, prompt-free native handshake for menu and staged-login probes.
+   * The staged form is deliberately not associated with a scheduler account or a live catalog. */
+  private async readNativeCatalog(account: string | { pendingEnterpriseBin: string }, root: string, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const policy: FilePolicy = { sessionId: '__catalog__', workspaceRoot: root, mode: 'read-only' }
+    const { client, initResult } = await this.newClient(account, policy, env, signal)
+    let sessionId: string | undefined
+    const stop = () => client.dispose(signal.reason)
+    signal.addEventListener('abort', stop, { once: true })
+    try {
+      signal.throwIfAborted()
+      const res = await client.sessionNew({ cwd: root, mcpServers: [] })
+      sessionId = res.sessionId
+      signal.throwIfAborted()
+      return { res, initResult }
+    } finally {
+      try { if (!signal.aborted) await this.finishHelperSession(client, initResult, sessionId) }
+      finally { signal.removeEventListener('abort', stop); client.dispose() }
+    }
+  }
+
+  /** Verify only pending credentials. No retries, fallback leases, cached models or publication. */
+  async verifyPendingEnterprise(bin: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+    if (!env.HOME || !env.SSH_CONNECTION || env.AGY_ACP_FORCE_FILE_STORAGE !== '1') throw new Error('企业登录核验必须使用隔离 HOME')
+    const deadline = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(30_000)])
+    deadline.throwIfAborted()
+    const aborted = Promise.withResolvers<never>()
+    const listener = addAbortListener(deadline, () => aborted.reject(deadline.reason))
+    const probe = async () => {
+      const cfg = this.deps.getConfig()
+      await this.egressGuard.assertAllowed({ accountId: '__pending_enterprise__', env, mode: cfg.geoFenceMode, signal: deadline })
+      const result = await this.readNativeCatalog({ pendingEnterpriseBin: bin }, cwd, env, deadline)
+      deadline.throwIfAborted()
+      if (!result.res.sessionId?.trim() || !modelCatalog(result.res).models.length) throw new Error('Empty ACP session or catalog')
+      return result
+    }
+    try { return await Promise.race([probe(), aborted.promise]) }
+    catch {
+      // Do not surface raw enterprise RPC, authentication, path or proxy diagnostics.
+      throw new Error('企业 ACP 核验未通过：未能确认企业身份和可用模型，账号未保存')
+    } finally { listener[Symbol.dispose]() }
+  }
+
+  publishVerifiedEnterprise(accountId: string, { res, initResult }: { res: SessionNewResult; initResult: InitializeResult }): void {
+    if (!this.accountStates().some(a => a.enabled && a.id === accountId)) return
+    this.evictSessionsForAccount(accountId)
+    const preferred = this.accountProvider.getPreferredAccountId?.()
+    const publish = preferred === accountId || (!preferred && this.enabledAccountCount() === 1)
+    if (publish) this.initResult = initResult
+    this.captureCatalogFromSession(res, { accountId, fromProbe: publish ? 'menu' : 'target',
+      image: initResult.agentCapabilities?.promptCapabilities?.image === true })
   }
 
   private async probeCatalog(
@@ -1549,43 +1623,25 @@ export class AcpSessionPool extends EventEmitter {
     for (let attempt = 0; attempt < maxAccounts; attempt++) {
       const lease = target?.verification ? await this.acquireVerificationLease(target.accountId) : await this.acquireAccountLease(
         '__catalog__',
-        target?.model ?? '',
+        target?.model,
         triedAccounts.size > 0 ? triedAccounts : undefined,
       )
-      let client: AcpClient | undefined
       const signal = AbortSignal.any([baseSignal, this.generation(lease.accountId).controller.signal])
       const root = cwd || cfg.workspaceRoot || process.cwd()
-      let probeId: string | undefined
-      let probeInit: InitializeResult | undefined
       try {
         signal.throwIfAborted()
         if (target && lease.accountId !== target.accountId) throw new Error('ACP catalog account changed during preparation; retry the turn')
         await this.assertEgressAllowed(lease.accountId, lease.env, signal)
-        // No initiating agent: never prompt, attach MCP, or start an unrestricted helper.
-        const launched = await this.newClient(lease.accountId, { sessionId: '__catalog__', workspaceRoot: root, mode: 'read-only' }, lease.env, signal)
-        client = launched.client
-        probeInit = launched.initResult
+        const { res, initResult } = await this.readNativeCatalog(lease.accountId, root, lease.env, signal)
         signal.throwIfAborted()
-        const activeClient = client
-        const stop = () => activeClient.dispose(signal.reason)
-        signal.addEventListener('abort', stop, { once: true })
-        try {
-          const res = await client.sessionNew({ cwd: root, mcpServers: [] })
-          probeId = res.sessionId
-          signal.throwIfAborted()
-          if (expectedGen !== undefined && expectedGen !== this.catalogGeneration) {
-            return this.cachedModels
-          }
-          const live = this.captureCatalogFromSession(res, {
-            accountId: lease.accountId, fromProbe: target && !(target.verification && this.accountProvider.getPreferredAccountId?.() === target.accountId) ? 'target' : 'menu',
-            image: launched.initResult.agentCapabilities?.promptCapabilities?.image === true,
-          })
-          this.accountProvider.markAuthVerified?.(lease.accountId)
-          if (target) return live.models
-        } finally {
-          signal.removeEventListener('abort', stop)
-        }
-        return this.cachedModels
+        if (expectedGen !== undefined && expectedGen !== this.catalogGeneration) return this.cachedModels
+        this.assertAccountEnabled(lease.accountId)
+        const live = this.captureCatalogFromSession(res, {
+          accountId: lease.accountId, fromProbe: target && !(target.verification && this.accountProvider.getPreferredAccountId?.() === target.accountId) ? 'target' : 'menu',
+          image: initResult.agentCapabilities?.promptCapabilities?.image === true,
+        })
+        this.accountProvider.markAuthVerified?.(lease.accountId)
+        return target ? live.models : this.cachedModels
       } catch (err) {
         signal.throwIfAborted()
         if (target?.verification) throw err
@@ -1611,8 +1667,6 @@ export class AcpSessionPool extends EventEmitter {
         }
         throw err
       } finally {
-        if (!signal.aborted) await this.finishHelperSession(client, probeInit, probeId)
-        client?.dispose()
         lease.release()
       }
     }
@@ -1645,16 +1699,33 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   enabledAccountCount(): number {
-    const snapshots = this.accountProvider.getHealthSnapshots?.()
-    if (snapshots && snapshots.length > 0) {
-      return Math.max(1, snapshots.filter((a) => a.enabled).length)
+    return this.accountStates().filter(a => a.enabled).length
+  }
+
+  private accountStates(): ReadonlyArray<Pick<AccountHealthSnapshot, 'id' | 'enabled'>> {
+    return this.accountProvider.getAccountStates?.() ?? this.accountProvider.getHealthSnapshots?.() ?? []
+  }
+
+  private assertAccountEnabled(id: string): void {
+    const account = this.accountStates().find(a => a.id === id)
+    if (!account?.enabled) throw new Error(`账号“${id}”${account ? '已停用' : '不存在'}`)
+  }
+
+  /** Validate inventory before any discovery or I/O, including cached session reuse. */
+  assertModelAccountAvailable(model: string): void {
+    const states = this.accountStates()
+    const rule = resolveModelAccountRoute(this.accountProvider.getModelRouting?.(), model)?.rule
+    if (rule?.fallback === 'strict') {
+      const account = states.find(a => a.id === rule.accountId)
+      if (!account?.enabled) throw new Error(`模型“${model}”已严格锁定到账号“${rule.accountId}”：${account ? '账号已停用' : '账号不存在'}`)
     }
-    return Math.max(1, this.deps.getConfig().accounts.filter((a) => a.enabled !== false).length || 1)
+    if (!states.some(a => a.enabled)) throw new Error(NO_ENABLED_ACCOUNTS)
   }
 
   /** Switch future turns without interrupting an in-flight prompt. Cold bindings are
    * resumed only after the scheduler acquires a lease for the same account. */
   switchActiveAccount(accountId: string | null): void {
+    if (accountId !== null) this.assertAccountEnabled(accountId)
     if (accountId !== null && this.catalogAccountId !== accountId) {
       this.restartCatalogProbe(); this.clearDisplayedCatalog()
     }
@@ -1690,6 +1761,7 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   async verifyAccountAuthAndRefreshCatalog(accountId:string): Promise<'verified' | 'local_only'> {
+    this.assertAccountEnabled(accountId)
     this.evictSessionsForAccount(accountId)
     const generation = this.generation(accountId)
     let status: 'verified' | 'local_only' = 'local_only'
@@ -1697,7 +1769,7 @@ export class AcpSessionPool extends EventEmitter {
       const models = await this.probeCatalog(undefined, undefined, {accountId, model:'', verification:true}, AbortSignal.any([this.lifetime.signal, generation.controller.signal]))
       if (models.length) status = 'verified'
     } catch { /* Local credentials remain intact even when an older CLI rejects authenticate. */ }
-    if (this.disposed || generation !== this.generation(accountId)) return 'local_only'
+    if (this.disposed || generation !== this.generation(accountId) || !this.accountStates().some(a => a.enabled && a.id === accountId)) return 'local_only'
     if (status === 'local_only' && this.accountProvider.getPreferredAccountId?.() === accountId && this.catalogAccountId !== accountId) this.clearDisplayedCatalog()
     this.deps.onAccountVerification?.(accountId,status); this.emitStatus(); return status
   }
@@ -1715,7 +1787,7 @@ export class AcpSessionPool extends EventEmitter {
     const old = this.generation(accountId)
     this.generations.set(accountId,{version:old.version+1, revision:++this.leaseRevision, controller:new AbortController()})
     old.controller.abort(reason ?? new Error('Account credentials changed'))
-    this.deps.sessionIndex?.deleteAccount(accountId)
+    this.deps.sessionIndex?.deleteAccount(accountId, this.accountSource(accountId))
     this.accountCatalogs.delete(accountId)
     this.quotaSamples.delete(accountId); this.quotaReads.delete(accountId); this.accountProvider.clearQuotaSamples?.(accountId)
     if (this.catalogAccountId === accountId || (this.accountProvider.getPreferredAccountId?.() === accountId && this.catalogAccountId !== undefined)) this.clearDisplayedCatalog()
@@ -1788,7 +1860,7 @@ export class AcpSessionPool extends EventEmitter {
   ): ModelCatalog {
     const snapshot = modelCatalog(res)
     if (fromProbe && !snapshot.models.length) throw new Error('agy returned an empty ACP model catalog')
-    if (this.disposed) return snapshot
+    if (this.disposed || !this.accountStates().some(a => a.enabled && a.id === accountId)) return snapshot
     const account: AccountModelCatalog = this.accountCatalogs.get(accountId) ?? { catalog: { models: [], routes: new Map() }, windows: new Map() }
     if (image !== undefined) account.image = image
     this.accountCatalogs.set(accountId, account)

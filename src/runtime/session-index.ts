@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { AccountSource } from '../common/types.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 
 const MAX_INDEX_FILE_BYTES = 256 * 1024
@@ -14,11 +15,19 @@ export interface PersistedSessionBinding {
   dshSessionKey: string
   acpSessionId: string
   accountId: string
+  /** Missing in legacy indexes, where `default` could also mean the automatic machine account. */
+  accountSource?: AccountSource
   cwd: string
   policyFingerprint: string
   appliedSystemHash?: string | null
   title?: string
   updatedAt: number
+}
+
+/** A legacy `default` binding has no proven owner; neither resume nor evict it by account ID. */
+export function matchesBindingAccount(binding: PersistedSessionBinding, accountId: string, source?: AccountSource): boolean {
+  if (binding.accountId !== accountId) return false
+  return binding.accountSource ? (!source || binding.accountSource === source) : accountId !== 'default'
 }
 
 export interface SessionIndexOptions {
@@ -59,6 +68,7 @@ function sanitizeBinding(raw: unknown, keyFallback: string): PersistedSessionBin
     dshSessionKey,
     acpSessionId: rec.acpSessionId,
     accountId: rec.accountId,
+    ...(rec.accountSource === 'host' || rec.accountSource === 'managed' ? { accountSource: rec.accountSource } : {}),
     cwd: rec.cwd,
     policyFingerprint: rec.policyFingerprint,
     updatedAt: Math.round(rec.updatedAt),
@@ -216,10 +226,14 @@ export class SessionIndex {
     return existed
   }
 
-  deleteAccount(accountId: string): void {
+  deleteAccount(accountId: string, source?: AccountSource): void {
     this.ensureLoaded()
     let changed = false
-    for (const [key, binding] of this.entries) if (binding.accountId === accountId) { this.entries.delete(key); changed = true }
+    for (const [key, binding] of this.entries) {
+      if (!matchesBindingAccount(binding, accountId, source)) continue
+      this.entries.delete(key)
+      changed = true
+    }
     if (changed) this.flushBestEffort()
   }
 

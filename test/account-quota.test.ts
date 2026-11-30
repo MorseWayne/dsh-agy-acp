@@ -4,7 +4,7 @@ import { resolveConfig } from '../src/common/config.ts'
 import { AccountQuotaError, mapQuotaGroupsToFamilies, parseQuotaOutput, readAccountQuota } from '../src/runtime/account-quota.ts'
 import { EgressGuard } from '../src/runtime/egress-guard.ts'
 import { AcpSessionPool } from '../src/runtime/session-pool.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 
 const usage = (groups: unknown[]) => JSON.stringify({ event: 'command_result', command: { name: 'usage', data: { groups } } })
 
@@ -36,6 +36,7 @@ test('refreshAccountQuota blocks locally with HTTP 451 and zero subprocess launc
   let launches = 0
   const pool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     egressGuard: new EgressGuard({
       probeFn: async () => ({
         status: 'unsupported',
@@ -55,7 +56,7 @@ test('refreshAccountQuota blocks locally with HTTP 451 and zero subprocess launc
   t.after(() => pool.dispose())
 
   await assert.rejects(
-    pool.refreshAccountQuota('default'),
+    pool.refreshAccountQuota(FIXTURE_ACCOUNT_ID),
     (err: unknown) => err instanceof AccountQuotaError && err.status === 451 && err.message.includes('HK'),
   )
   assert.equal(launches, 0)

@@ -6,7 +6,7 @@ import type { StatusSnapshot } from '../src/common/types.ts'
 import { formatAgyStatusReport, runAgyDoctor } from '../src/runtime/doctor.ts'
 import { EgressGuard } from '../src/runtime/egress-guard.ts'
 import { AcpSessionPool } from '../src/runtime/session-pool.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost } from './fixtures/session-policy.ts'
 
 const FAKE_AGY_BIN = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
 
@@ -95,11 +95,32 @@ test('formatAgyStatusReport outputs structured Chinese overview and redacts any 
   assert.equal(text.includes('AIzaSySecretKey'), false)
 })
 
+test('runAgyDoctor checks local CLI but skips egress and model discovery with no enabled account', async t => {
+  const prepareArgv = t.mock.fn(async () => assert.fail('no provider helper may launch'))
+  const pool = new AcpSessionPool({ ...fakeHost, prepareArgv, getConfig: () => resolveConfig(), resolveBin: () => FAKE_AGY_BIN })
+  t.after(() => pool.dispose())
+  const egress = t.mock.method(pool, 'checkAccountEgress')
+  const refresh = t.mock.method(pool, 'refreshModels')
+  const report = await runAgyDoctor({ pool, resolveBin: () => FAKE_AGY_BIN,
+    prepareArgv: async (argv, policy) => {
+      assert.deepEqual(argv, [FAKE_AGY_BIN, '--version'])
+      assert.equal(policy.mode, 'read-only')
+      return [process.execPath, '-e', 'console.log("agy version 1.5.17")']
+    },
+  })
+  assert.match(report.text, /没有启用的账号，已跳过出口检测/)
+  assert.match(report.text, /添加或启用账号；未请求模型目录/)
+  assert.equal(egress.mock.callCount(), 0)
+  assert.equal(refresh.mock.callCount(), 0)
+  assert.equal(prepareArgv.mock.callCount(), 0)
+})
+
 test('runAgyDoctor verifies healthy setup, enforces read-only sandbox confinement, and skips upstream probe when geo-blocked', async () => {
   // 1. Healthy setup: all 5 checks PASS under read-only confinement
   const observedPolicies: string[] = []
   const healthyPool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     egressGuard: new EgressGuard({
       probeFn: async () => ({
         status: 'supported',
@@ -144,6 +165,7 @@ test('runAgyDoctor verifies healthy setup, enforces read-only sandbox confinemen
   let childLaunches = 0
   const blockedPool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     egressGuard: new EgressGuard({
       probeFn: async () => ({
         status: 'unsupported',

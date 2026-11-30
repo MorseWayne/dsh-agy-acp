@@ -14,7 +14,7 @@ import { defineAgyAcpMirrorTool } from '../src/provider/mirror-tool.ts'
 import { AcpRunStore, encodeMirrorCallId } from '../src/provider/run-store.ts'
 import { decidePermission, isDshReverseMcpToolCall, type SessionPolicy } from '../src/runtime/permission-manager.ts'
 import { AcpSessionPool } from '../src/runtime/session-pool.ts'
-import { fakeHost } from './fixtures/session-policy.ts'
+import { createFixtureAccountProvider, fakeHost } from './fixtures/session-policy.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const FAKE_AGY_BIN = path.join(__dirname, 'fixtures', 'fake-agy.mjs')
@@ -46,10 +46,14 @@ function createDelegationHarness(opts?: { canUseMirrorTool?: (sessionKey: string
       parameters: { type: 'object', properties: { query: { type: 'string' } }, additionalProperties: false },
     },
     { name: 'wait_agent', description: 'Wait for agent input', parameters: { type: 'object', properties: { timeout_ms: { type: 'number' } } } },
+    { name: 'send_message', description: 'Send to another fixture agent', parameters: { type: 'object', properties: {
+      agent: { type: 'string' }, message: { type: 'string' },
+    } } },
   ]
 
   const pool: AcpSessionPool = new AcpSessionPool({
     ...fakeHost,
+    accountProvider: createFixtureAccountProvider(),
     getConfig: () => cfg,
     resolveBin: () => FAKE_AGY_BIN,
     onSessionClosed: (key) => {
@@ -193,6 +197,53 @@ test('delegates reverse MCP calls as real DSH native tool-call steps, suppresses
   const errFinal = errSpan2.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
   assert.equal(errFinal, 'MCP_RESULT:ERR:Error: the user rejected tool "ops_glob"')
   assert.equal(errSpan2.find((c) => c.type === 'finish')?.reason.kind, 'stop')
+})
+
+for (const { scenario, tool, isError, kind } of [
+  { scenario: 'delivered', tool: 'send_message', isError: false, kind: 'stop' },
+  { scenario: 'rejected', tool: 'send_message', isError: true, kind: 'error' },
+  { scenario: 'other-tool', tool: 'ops_glob', isError: false, kind: 'error' },
+  { scenario: 'ordinary-completed', tool: 'ops_glob', isError: false, kind: 'stop' },
+  { scenario: 'unrelated-wrapper', tool: 'ops_glob', isError: false, kind: 'error' },
+  { scenario: 'failed-after-delivery', tool: 'send_message', isError: false, kind: 'error' },
+] as const) {
+  test(`terminal reverse MCP delivery evidence: ${scenario}`, { timeout: 10_000 }, async t => {
+    const harness = createDelegationHarness()
+    t.after(() => harness.dispose())
+    const sessionId = 'terminal-delivery'
+    const history: unknown[] = [{ role: 'user', content: [{ type: 'text', text: `DELEGATE_MCP_TERMINAL_SEND:${scenario}` }] }]
+    const tools = scenario === 'ordinary-completed' || scenario === 'unrelated-wrapper'
+      ? [...harness.dshTools, { name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }]
+      : harness.dshTools
+    const stream = () => collectChunks(harness.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
+      sessionId, tools, messages: history,
+    } as unknown as GenerateOptions))
+    const first = await stream()
+    assert.equal(first.find(c => c.type === 'finish')?.reason.kind, 'tool-calls')
+    const calls = first.flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+    assert.deepEqual(calls.map(c => c.name), [tool])
+    const call = calls[0]!
+    const receipt = { type: 'text', text: isError ? 'Fixture delivery was denied'
+      : scenario === 'ordinary-completed' || scenario === 'unrelated-wrapper' ? 'fixture.txt' : '{"delivered":true}' }
+    history.push({ role: 'assistant', content: [call] }, { role: 'tool', toolCallId: call.id, content: [receipt], isError })
+    const last = await stream()
+    assert.equal([...first, ...last].some(c => c.type === 'text-delta'), false)
+    const finishes = last.filter(c => c.type === 'finish')
+    assert.deepEqual(finishes.map(c => c.reason.kind), [kind])
+    const reason = finishes[0]?.reason
+    const code = scenario === 'unrelated-wrapper' ? 'ACP_TOOL_RESULT_UNKNOWN' : kind === 'error' ? 'ACP_TOOL_INCOMPLETE' : undefined
+    assert.equal(reason && 'failure' in reason ? reason.failure?.code : undefined, code)
+  })
+}
+
+test('terminal reverse MCP wrapper can report gateway failure before any host call', () => {
+  const rec = new AcpRunStore().create('gateway-failed')
+  rec.delegatesMcp = true
+  rec.pushUpdate({ sessionUpdate: 'tool_call', toolCallId: 'gateway-failed', name: 'mcp_dsh-tools_send_message', status: 'failed' })
+  assert.equal(rec.isSuppressedMcpTool('gateway-failed'), true)
+  const reason = rec.finishReason('end_turn')
+  assert.equal(reason.kind, 'error')
+  assert.equal(reason.failure?.code, 'ACP_TOOL_INCOMPLETE')
 })
 
 for (const scenario of ['wait only', 'parallel after wait', 'native before wait'] as const) {

@@ -69,10 +69,11 @@ function accountRow(entry: AccountUsageEntry, pool: UsageCounter, account?: Acco
       `${MODEL_FAMILY_META[family].label} · ${formatTokens(c.totalTokens)} · ${c.requests} 次` +
       (c.rateLimited ? ` · 限流 ${c.rateLimited}` : '') + (c.failed ? ` · 失败 ${c.failed}` : ''))]
   })
-  return h('li', { key: entry.accountId, className: 'agy-acp-usage-row' },
+  return h('li', { key: JSON.stringify([entry.accountId, !!entry.historical]), className: 'agy-acp-usage-row' },
     h('div', { className: 'agy-acp-usage-line' },
       h('strong', null, name),
-      !account ? h('span', { className: pill }, '已移除') : account.enabled === false ? h('span', { className: pill }, '已停用') : null,
+      entry.historical ? h('span', { className: pill }, '历史记录') :
+        !account ? h('span', { className: pill }, '已移除') : account.enabled === false ? h('span', { className: pill }, '已停用') : null,
       h('span', { className: 'agy-acp-usage-share' }, share)),
     h(ProgressBar, { valuePct: pct, ariaLabel: `${name}的${share}` }),
     h('div', { className: 'agy-acp-usage-line' },
@@ -127,7 +128,7 @@ export function renderAccountUsagePanel(
     window ? h(React.Fragment, null, poolSummary(window.totals),
       h('h4', { className: 'agy-acp-usage-heading' }, '各账号用量'),
       window.accounts.length ? h('ul', { className: 'agy-acp-list agy-acp-usage-list' },
-        ...window.accounts.map(entry => accountRow(entry, window.totals, byId.get(entry.accountId)))) :
+        ...window.accounts.map(entry => accountRow(entry, window.totals, entry.historical ? undefined : byId.get(entry.accountId)))) :
         h('p', { className: 'agy-acp-muted' }, `当前时段暂无账号用量记录。${historyHint}`)) :
       h('p', { className: 'agy-acp-muted' }, '暂未收到用量统计，等待连接或插件更新。'))
 }

@@ -98,9 +98,9 @@ export const AccountCard = React.memo(function AccountCard({
   canToggleEnabled = false,
   canSwitch = false,
   switching = false,
-  hasMultipleAccounts = false,
   startingLogin = false,
   preparingManualLogin = false,
+  manualLoginDisabled = false,
   autoRefreshing = false,
   autoQuotaError = '',
   onSelect,
@@ -117,9 +117,9 @@ export const AccountCard = React.memo(function AccountCard({
   canToggleEnabled?: boolean
   canSwitch?: boolean
   switching?: boolean
-  hasMultipleAccounts?: boolean
   startingLogin?: boolean
   preparingManualLogin?: boolean
+  manualLoginDisabled?: boolean
   autoRefreshing?: boolean
   autoQuotaError?: string
   applyStatus: (value: StatusSnapshot) => void
@@ -180,7 +180,7 @@ export const AccountCard = React.memo(function AccountCard({
       if (onRefreshAuth) {
         await onRefreshAuth()
       } else {
-        const res = await refreshAccountAuth(account.id)
+        const res = await refreshAccountAuth(account.id, 'current')
         if (res.status) applyStatus(res.status)
         if (res.ok) {
           const updated = res.status?.accounts.find(a => a.id === account.id)
@@ -240,12 +240,11 @@ export const AccountCard = React.memo(function AccountCard({
   const sourceLabel =
     account.source === 'managed'
       ? '控制台托管'
-      : account.source === 'default'
-        ? '本机默认'
-        : account.source === 'host'
-          ? '配置文件'
-          : null
+      : account.source === 'host'
+        ? '配置文件'
+        : null
 
+  const panelLabel = account.label
   const isActive = Boolean(account.enabled && (account.isPreferred || account.isEffectiveActive))
   const labelLower = account.label.toLowerCase()
   const idLower = account.id.toLowerCase()
@@ -268,7 +267,7 @@ export const AccountCard = React.memo(function AccountCard({
         h(
           'h4',
           { style: { margin: 0, fontSize: '14px', fontWeight: 600 } },
-          account.label,
+          panelLabel,
           titleSub
             ? h('small', { className: 'agy-acp-muted', style: { fontWeight: 400 } }, ` · ${titleSub}`)
             : null,
@@ -300,16 +299,7 @@ export const AccountCard = React.memo(function AccountCard({
           ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--success' }, '已登录')
           : account.authStatus === 'not_logged_in'
             ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--warn' }, '待登录')
-            : account.authStatus === 'unknown' && account.source === 'default'
-              ? h(
-                  'span',
-                  {
-                    className: 'agy-acp-pill agy-acp-pill--sm',
-                    title: '复用本机终端 agy / 系统钥匙串登录态，首次使用或面板登录后自动确认状态',
-                  },
-                  '本机凭据',
-                )
-              : null,
+            : null,
         verificationBadge
           ? h(
               'span',
@@ -335,28 +325,28 @@ export const AccountCard = React.memo(function AccountCard({
                 disabled: !!pending || switching,
                 className: 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm',
                 onClick: onSelect,
-                'aria-label': `切换到账号 ${account.label}`,
+                'aria-label': `切换到账号 ${panelLabel}`,
               },
               switching ? '切换中…' : '使用此账号',
             )
           : null,
-        account.canInteractiveLogin && onStartLogin
+        !isBusiness && account.canInteractiveLogin && onStartLogin
           ? h(
               'button',
               {
                 type: 'button',
-                disabled: !!pending || startingLogin || !agyFound,
-                title: !agyFound ? '请先在顶部安装 agy CLI' : undefined,
+                disabled: !account.enabled || !!pending || startingLogin || !agyFound,
+                title: !account.enabled ? '请先启用账号' : !agyFound ? '请先在顶部安装 agy CLI' : undefined,
                 className:
                   account.authStatus === 'not_logged_in'
                     ? 'agy-acp-btn agy-acp-btn--primary agy-acp-btn--sm'
                     : 'agy-acp-btn agy-acp-btn--sm',
                 onClick: onStartLogin,
-                'aria-label': `引导登录 ${account.label}`,
+                'aria-label': `引导登录 ${panelLabel}`,
               },
               startingLogin
                 ? '正在生成链接…'
-                : account.authStatus === 'logged_in' || (account.authStatus === 'unknown' && account.source === 'default')
+                : account.authStatus === 'logged_in'
                   ? '重新登录'
                   : '登录账号',
             )
@@ -366,13 +356,13 @@ export const AccountCard = React.memo(function AccountCard({
               'button',
               {
                 type: 'button',
-                disabled: !!pending || !agyFound,
-                title: !agyFound ? '请先在顶部安装 agy CLI' : '重新同步本地隔离凭据并向 Google 在线核验',
+                disabled: !account.enabled || !!pending || !agyFound,
+                title: !account.enabled ? '请先启用账号' : !agyFound ? '请先在顶部安装 agy CLI' : '核验当前账号的凭据；若刚在终端完成登录，请使用命令面板中的「刷新接管」',
                 className: 'agy-acp-btn agy-acp-btn--sm',
                 onClick: () => void handleRefreshAuth(),
-                'aria-label': `刷新 ${account.label} 的认证状态`,
+                'aria-label': `刷新 ${panelLabel} 的认证状态`,
               },
-              pending === 'refresh-auth' ? '核验中…' : '刷新状态',
+              pending === 'refresh-auth' ? '核验中…' : '刷新认证状态',
             )
           : null,
         isManagedBusiness && onManualLogin
@@ -380,13 +370,13 @@ export const AccountCard = React.memo(function AccountCard({
               'button',
               {
                 type: 'button',
-                disabled: !!pending || preparingManualLogin || !agyFound,
-                title: !agyFound ? '请先在顶部安装 agy CLI' : '生成隔离目录的 SSH 终端登录命令（兜底）',
+                disabled: !account.enabled || !!pending || manualLoginDisabled || preparingManualLogin || !agyFound,
+                title: !account.enabled ? '请先启用账号' : !agyFound ? '请先在顶部安装 agy CLI' : '在运行 DSH 的机器上使用隔离目录登录',
                 className: 'agy-acp-btn agy-acp-btn--sm',
                 onClick: onManualLogin,
-                'aria-label': `终端登录 ${account.label}`,
+                'aria-label': `终端登录 ${panelLabel}`,
               },
-              preparingManualLogin ? '准备中…' : '终端登录',
+              preparingManualLogin ? '准备中…' : account.authStatus === 'logged_in' ? '在终端重新登录' : '在终端登录',
             )
           : null,
         h(
@@ -396,7 +386,7 @@ export const AccountCard = React.memo(function AccountCard({
             disabled: !!pending || !account.enabled,
             className: 'agy-acp-btn agy-acp-btn--sm',
             onClick: () => void act('egress'),
-            'aria-label': `检测 ${account.label} 的网络出口`,
+            'aria-label': `检测 ${panelLabel} 的网络出口`,
           },
           pending === 'egress' ? '检测中…' : '检测出口',
         ),
@@ -408,7 +398,7 @@ export const AccountCard = React.memo(function AccountCard({
             className: 'agy-acp-btn agy-acp-btn--sm',
             title: unavailable || undefined,
             onClick: () => void act('refresh'),
-            'aria-label': `刷新 ${account.label} 的配额`,
+            'aria-label': `刷新 ${panelLabel} 的配额`,
           },
           isRefreshingQuota ? '刷新中…' : '刷新配额',
         ),
@@ -456,7 +446,7 @@ export const AccountCard = React.memo(function AccountCard({
                 disabled: !!pending,
                 className: 'agy-acp-btn agy-acp-btn--sm agy-acp-btn--danger',
                 onClick: () => void act('clear'),
-                'aria-label': `清除 ${account.label} 的本地冷却`,
+                'aria-label': `清除 ${panelLabel} 的本地冷却`,
               },
               pending === 'clear' ? '清除中…' : account.tosBlocked ? '解除隔离与冷却' : '清除本地冷却',
             )
@@ -475,7 +465,7 @@ export const AccountCard = React.memo(function AccountCard({
           h(
             'div',
             { style: { display: 'grid', gap: '4px' } },
-            h('strong', { style: { fontSize: '12.5px' } }, `确认删除账号「${account.label}」？`),
+            h('strong', { style: { fontSize: '12.5px' } }, `确认删除账号「${panelLabel}」？`),
             h(
               'label',
               { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
@@ -540,14 +530,6 @@ export const AccountCard = React.memo(function AccountCard({
             style: { marginTop: '4px', color: theme.textSecondary },
           },
           enterpriseMetaParts.join(' · '),
-        )
-      : null,
-
-    account.source === 'default' && account.enabled && hasMultipleAccounts
-      ? h(
-          'div',
-          { className: 'agy-acp-caption', style: { marginTop: '4px' } },
-          '复用本机终端 agy 登录态；若已通过「+ 添加账号」登录同一账号，可点「停用」隐藏此项。',
         )
       : null,
 

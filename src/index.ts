@@ -1,10 +1,10 @@
-import { watch } from 'node:fs'
-import { join } from 'node:path'
+import { realpathSync, statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
-import { DEFAULT_ACCOUNT_ID, maskProxyUrlForDisplay, validateProxyUrl } from './common/account-validation.ts'
+import { maskProxyUrlForDisplay, validateProxyUrl } from './common/account-validation.ts'
 import { resolveConfig } from './common/config.ts'
 import {
   DEFAULT_MAX_EAGER_SCHEMA_BYTES,
@@ -36,8 +36,9 @@ import { AccountLoginError, AccountLoginManager } from './runtime/account-login.
 import { buildAccountEnv, MultiAccountPool } from './runtime/account-pool.ts'
 import {
   AccountStore,
+  AccountStoreError,
   detectAccountIdentityFromHome,
-  inspectAccountAuthStatus, hasLocalOAuthTokenFile,
+  inspectAccountAuthStatus,
   MANAGED_ACCOUNT_SSH_SENTINEL,
 } from './runtime/account-store.ts'
 import { resolveAgyBin } from './runtime/bin.ts'
@@ -51,7 +52,7 @@ import { SessionPolicyChangedError } from './runtime/permission-manager.ts'
 import { SessionIndex } from './runtime/session-index.ts'
 import { AcpSessionPool } from './runtime/session-pool.ts'
 import { UsageStore } from './runtime/usage-store.ts'
-import { registerAcpRoutes, type ConnectionLike, type WebServerLike } from './transport/sse.ts'
+import { ENTERPRISE_WEB_LOGIN_DISABLED, registerAcpRoutes, type ConnectionLike, type WebServerLike } from './transport/sse.ts'
 
 export const name = '@morsewayne/dsh-agy-acp'
 export const inject = ['llm', 'commands', 'agents', 'permissionPresets', 'approval', 'sandboxPolicy', 'sandbox']
@@ -66,6 +67,19 @@ interface DshLlmServiceLike {
   listProviders?(): LlmProviderInfo[]
   listModels?(provider: string): Promise<LlmModelInfo[]>
   stream?(options: GenerateOptions): AsyncIterable<StreamChunk>
+}
+
+// The manual-login verifier runs in an empty cwd; pin the executable selected by the host.
+function enterpriseLoginBin(bin: string | null): string {
+  try { if (bin && isAbsolute(bin) && statSync(bin).isFile()) return realpathSync(bin) } catch { /* fail closed */ }
+  throw new AccountLoginError('企业登录需要可信的 agy CLI 绝对路径，请检查宿主配置', 409)
+}
+
+function pendingLoginEnv(pendingId: string, homeDir: string, proxyUrl?: string): NodeJS.ProcessEnv {
+  return buildAccountEnv({ id: `pending-${pendingId}`, homeDir, proxyUrl,
+    env: { SSH_CONNECTION: MANAGED_ACCOUNT_SSH_SENTINEL, BROWSER: 'none',
+      ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, ALL_PROXY: proxyUrl } : {}) },
+  })!
 }
 
 export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): void {
@@ -242,43 +256,31 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     ? new CredentialSlotLeaseManager({ slotDir: cfg.credentialSlotDir })
     : undefined
   const accountStore = new AccountStore({ log })
-  accountStore.load()
   const hostAccountIds = new Set(baseCfg.accounts.map(a => a.id))
-  let defaultAuthFailed = false
+  accountStore.load(hostAccountIds)
+  const initialProfiles = accountStore.buildEffectiveProfiles(baseCfg.accounts)
+  let hasEnabledAccount = initialProfiles.some(p => p.enabled !== false)
   let lastEnvCheck: EnvironmentCheckReport | null = null
-  let poolRef: AcpSessionPool | null = null
-  const markDefaultAuth = (state: 'verified' | 'failed'): void => {
-    if (state === 'verified') {
-      const wasFailed = defaultAuthFailed
-      defaultAuthFailed = false
-      const changed = accountStore.setDefaultAuthVerified(true)
-      if (wasFailed || changed) poolRef?.notifyStatusChange()
-    } else {
-      const wasFailed = defaultAuthFailed
-      defaultAuthFailed = true
-      const changed = accountStore.setDefaultAuthVerified(false)
-      if (!wasFailed || changed) poolRef?.notifyStatusChange()
-    }
-  }
   const multiAccountPool = new MultiAccountPool({
-    accounts: accountStore.buildEffectiveProfiles(baseCfg.accounts),
+    accounts: initialProfiles,
     preferredAccountId: accountStore.getPreferredAccountId(),
     modelRouting: cfg.modelAccountRouting,
     slotManager,
-    inspectAuthStatus: (profile) =>
-      inspectAccountAuthStatus(profile, {
-        defaultConnected: profile.id === DEFAULT_ACCOUNT_ID && accountStore.isDefaultAuthVerified(),
-        defaultAuthFailed: profile.id === DEFAULT_ACCOUNT_ID && defaultAuthFailed,
-      }),
-    onAuthObserved: (accountId, state) => {
-      if (accountId === DEFAULT_ACCOUNT_ID) markDefaultAuth(state)
-    },
+    inspectAuthStatus: inspectAccountAuthStatus,
     log,
   })
-  const syncManagedAccounts = (): void => {
+  const syncManagedAccounts = ({ prewarmIfFirst = false } = {}): void => {
     const profiles = accountStore.buildEffectiveProfiles(baseCfg.accounts)
+    const hadEnabledAccount = hasEnabledAccount
+    hasEnabledAccount = profiles.some(p => p.enabled !== false)
     multiAccountPool.syncProfiles(profiles)
     multiAccountPool.setPreferredAccount(accountStore.getPreferredAccountId())
+    if (hadEnabledAccount && !hasEnabledAccount) {
+      pool.invalidateCatalog()
+      pool.notifyStatusChange()
+    } else if (!hadEnabledAccount && hasEnabledAccount && prewarmIfFirst && cfg.enabled) {
+      void pool.refreshModels().catch(() => {})
+    }
   }
 
   const installer = new AgyInstaller({
@@ -293,9 +295,6 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
 
   const loginManager = new AccountLoginManager({
     onLoginSuccess: async (accountId) => {
-      if (accountId === DEFAULT_ACCOUNT_ID) {
-        markDefaultAuth('verified')
-      }
       pool.clearAccountCooldown(accountId)
       if (multiAccountPool.getProfile(accountId)?.authMethod !== 'oauth-business') {
         pool.evictSessionsForAccount(accountId)
@@ -442,7 +441,27 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     },
     log,
   })
-  poolRef = pool
+
+  const requireLoginProfile = (id: string) => {
+    const profile = multiAccountPool.getProfile(id)
+    if (!profile) throw new AccountLoginError('未找到该账号', 404)
+    if (profile.enabled === false) throw new AccountLoginError('账号已停用', 409)
+    return profile
+  }
+
+  const verifyManualEnterpriseLogin = async (id: string) => {
+    const pendingId = `manual-${id}`, proxyUrl = multiAccountPool.getProfile(id)?.proxyUrl
+    const bin = enterpriseLoginBin(resolveAgyBin(cfg.agyBin))
+    const { account, catalog } = await accountStore.verifyAndCommitPendingEnterprise({
+      pendingId, targetAccountId: id, reservedHostIds: hostAccountIds, proxyUrl,
+    }, AbortSignal.timeout(30_000), async (home, signal) => {
+      const work = accountStore.createLoginWorkspace()
+      try { return await pool.verifyPendingEnterprise(bin, work.cwd, pendingLoginEnv(pendingId, home, proxyUrl), signal) }
+      finally { work.cleanup() }
+    })
+    syncManagedAccounts()
+    pool.publishVerifiedEnterprise(account.id, catalog)
+  }
 
   const boundaryEvents = new Set(['sandbox/mode', 'approval/policy', 'permission/preset'])
   ctx.on('session/event' as never, ((session: { id: string }, event: { type: string; data?: { turn?: number } }) => {
@@ -500,10 +519,11 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
 
   // Plugin status SSE and the host model menu are separate subscriptions.
   // Publish only changed/recovered catalogs, after the cache is ready for re-entry.
-  pool.on('models-updated', () => {
+  const notifyHostModels = (): void => {
     // The running host declares this event; the oldest supported peer typings do not.
     ;(ctx.emit as (event: 'llm/models-updated', provider: string) => void)('llm/models-updated', PROVIDER_ID)
-  })
+  }
+  pool.on('models-updated', notifyHostModels)
 
   // 1. Register LLM provider route & optional cross-provider auto-review redirect
   if (cfg.enabled) {
@@ -525,7 +545,8 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       }
       // A menu may already hold a catalog from before this plugin was reloaded.
       // Prime the actual read-only ACP catalog (no prompt, MCP or fabricated model IDs).
-      void pool.refreshModels().catch(() => { /* status and bounded retry are owned by the pool */ })
+      if (hasEnabledAccount) void pool.refreshModels().catch(() => { /* pool owns status and retry */ })
+      else notifyHostModels()
     }
   }
 
@@ -635,63 +656,71 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       startAgyInstall: (input) => installer.start(input),
       addAccount: async (body) => {
         const created = accountStore.addAccount(body, hostAccountIds)
-        syncManagedAccounts()
+        syncManagedAccounts({ prewarmIfFirst: true })
         return created
       },
       selectAccount: accountId => {
-        const validIds = new Set([DEFAULT_ACCOUNT_ID, ...hostAccountIds, ...accountStore.listManaged().map(a => a.id)])
+        const validIds = new Set([...hostAccountIds, ...accountStore.listManaged().map(a => a.id)])
         accountStore.setPreferredAccount(accountId, validIds)
         pool.switchActiveAccount(accountId)
       },
       updateAccount: async (body) => {
-        const updated = accountStore.updateAccount(body)
-        syncManagedAccounts()
         const targetId = typeof body.accountId === 'string' ? body.accountId.trim().toLowerCase() : ''
+        if (hostAccountIds.has(targetId)) throw new AccountStoreError('请在宿主配置中修改此账号', 409)
+        const updated = accountStore.updateAccount(body)
+        if (body.enabled === false && loginManager.getActiveSnapshot()?.accountId === targetId) loginManager.cancelLogin()
         if (targetId && (body.enabled === false || Object.hasOwn(body, 'proxyUrl'))) {
           pool.evictSessionsForAccount(
             targetId,
             new Error('该账号配置已变更或被停用，当前会话已关闭，下一轮将自动重新调度。'),
           )
         }
+        syncManagedAccounts({ prewarmIfFirst: true })
         return updated
       },
       removeAccount: async (accountId, opts) => {
         const cleanId = accountId.trim().toLowerCase()
-        if (loginManager.getActiveSnapshot()?.accountId === cleanId) {
-          loginManager.cancelLogin()
-        }
-        pool.evictSessionsForAccount(cleanId, new Error('该账号已被移除，当前会话已关闭。'))
+        if (hostAccountIds.has(cleanId)) throw new AccountStoreError('请在宿主配置中移除此账号', 409)
+        // Reject unknown IDs before touching a live login, session index, or catalog.
         accountStore.removeAccount(cleanId, opts)
+        if (loginManager.getActiveSnapshot()?.accountId === cleanId) loginManager.cancelLogin()
         syncManagedAccounts()
+        pool.evictSessionsForAccount(cleanId, new Error('该账号已被移除，当前会话已关闭。'))
       },
       getPrivateLogin: id => loginManager.getPrivateSnapshot(id),
-      submitLoginStep: (id,step) => loginManager.submitStep(id,step),
       prepareManualLogin: input => {
-        if (input.authMethod === 'oauth-personal') throw new AccountLoginError('终端兜底仅用于企业账号')
+        if (input.authMethod === 'oauth-personal') throw new AccountLoginError('终端登录仅用于企业账号')
+        if (input.accountId) requireLoginProfile(input.accountId)
         const result = accountStore.prepareManualEnterpriseLogin({...input, reservedHostIds:hostAccountIds, bin:resolveAgyBin(cfg.agyBin) ?? 'agy'})
         syncManagedAccounts(); return result
       },
-      refreshAuth: async id => {
-        if (hostAccountIds.has(id)) throw new AccountLoginError('仅可接管托管账号')
-        const rec = accountStore.syncManagedAccountAuthFromDisk(id)
+      refreshAuth: async (id, source) => {
+        if (requireLoginProfile(id).source !== 'managed') throw new AccountLoginError('仅可接管托管账号')
+        if (source !== 'current' && accountStore.hasManualPendingLogin(id)) {
+          await verifyManualEnterpriseLogin(id)
+          pool.notifyStatusChange()
+          return
+        }
+        const rec = accountStore.syncManagedAccountAuthFromDisk(id, false)
         syncManagedAccounts()
         if (rec.authStatus === 'logged_in') await pool.verifyAccountAuthAndRefreshCatalog(id)
         else pool.evictSessionsForAccount(id)
         pool.notifyStatusChange()
       },
-      startAccountLogin: async ({ accountId, proxyUrl, authMethod:method, label, gcpProjectId, gcpLocation }) => {
+      startAccountLogin: async ({ accountId, proxyUrl, label }) => {
+        // Older clients may omit the method or request personal OAuth for a business target.
+        const profile = accountId ? requireLoginProfile(accountId) : undefined
+        if (profile?.authMethod === 'oauth-business') throw new AccountLoginError(ENTERPRISE_WEB_LOGIN_DISABLED, 409)
+        if (profile?.source === 'host' && !profile.homeDir) {
+          throw new AccountLoginError('此宿主账号未配置独立 HOME，请通过宿主终端管理登录', 409)
+        }
         const bin = resolveAgyBin(cfg.agyBin)
         if (!bin) {
           throw new AccountLoginError('未检测到 agy 可执行文件，请先在上方点击「一键安装 agy」', 409)
         }
         const cwd = cfg.workspaceRoot || process.cwd()
 
-        // Direct one-click OAuth onboarding: no pre-filled account name/ID required.
-        const profile = accountId ? multiAccountPool.getProfile(accountId) : undefined
-        const authMethod = method ?? profile?.authMethod ?? 'oauth-personal'
-        if (accountId && !profile) throw new AccountLoginError('未找到该账号',404)
-        if (profile && profile.source !== 'managed' && authMethod === 'oauth-business') throw new AccountLoginError('企业账号必须使用独立托管 HOME',400)
-        if (!accountId || profile?.source === 'managed') {
+        if (!profile || profile.source === 'managed') {
           const proxyChecked = validateProxyUrl(proxyUrl ?? profile?.proxyUrl)
           if (!proxyChecked.ok) {
             throw new AccountLoginError(proxyChecked.error, 400)
@@ -699,63 +728,31 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
           const cleanProxy = proxyChecked.value || undefined
           const pendingId = randomUUID().slice(0, 12)
           const pendingHome = accountStore.preparePendingAccountHome(pendingId)
-          const pendingEnvOverrides: Record<string, string> = {
-            SSH_CONNECTION: MANAGED_ACCOUNT_SSH_SENTINEL,
-          }
-          if (cleanProxy) {
-            pendingEnvOverrides.HTTPS_PROXY = cleanProxy
-            pendingEnvOverrides.HTTP_PROXY = cleanProxy
-            pendingEnvOverrides.ALL_PROXY = cleanProxy
-          }
-          const env = buildAccountEnv({
-            id: `pending-${pendingId}`,
-            homeDir: pendingHome,
-            env: pendingEnvOverrides,
-            ...(cleanProxy ? { proxyUrl: cleanProxy } : {}),
-          })
+          const pendingLogin = new AbortController()
+          const env = pendingLoginEnv(pendingId, pendingHome, cleanProxy)
           return await loginManager.startLogin({
             accountId: accountId ?? `pending-${pendingId}`,
             accountLabel: label ?? profile?.label ?? '新 Google 账号',
             isNewAccount: !accountId,
-            authMethod, gcpProjectId, gcpLocation,
-            watchEnterpriseReady: notify => {
-              try {
-                const watcher = watch(join(pendingHome,'.gemini','antigravity-cli'), {persistent:false}, (_event,name) => { if (!name || name === 'antigravity-oauth-token') notify() })
-                watcher.on('error', () => watcher.close()); return () => watcher.close()
-              } catch { return () => {} }
-            },
-            isEnterpriseReady: () => hasLocalOAuthTokenFile(pendingHome,'oauth-business'),
+            authMethod: 'oauth-personal',
             proxyDisplay: maskProxyUrlForDisplay(cleanProxy),
-            bin,
-            env,
-            cwd,
-            onBeforeSuccess: async ({ outputLog, gcpProjectId: chosenProject, gcpLocation: chosenLocation }) => {
-              const identity = authMethod === 'oauth-business' ? {} : await detectAccountIdentityFromHome(pendingHome, {
-                env,
-                outputText: outputLog,
-              })
-              const created = accountStore.commitPendingAccount({
-                pendingId,
-                targetAccountId:accountId, authMethod, label, gcpProjectId: chosenProject ?? gcpProjectId, gcpLocation: chosenLocation ?? gcpLocation,
-                email: identity.email,
-                name: identity.name,
-                proxyUrl: cleanProxy,
-                reservedHostIds: hostAccountIds,
-              })
+            bin, env, cwd,
+            onBeforeSuccess: async ({ outputLog }) => {
+              const identity = await detectAccountIdentityFromHome(pendingHome, { env, outputText: outputLog })
+              pendingLogin.signal.throwIfAborted()
+              const created = accountStore.commitPendingAccount({ pendingId, targetAccountId: accountId,
+                authMethod: 'oauth-personal', label, ...identity, proxyUrl: cleanProxy, reservedHostIds: hostAccountIds })
               syncManagedAccounts()
               if (!accountId) pool.switchActiveAccount(created.id)
-              if (authMethod === 'oauth-business') await pool.verifyAccountAuthAndRefreshCatalog(created.id)
               return { accountId: created.id, accountLabel: created.label }
             },
             onCleanup: () => {
+              pendingLogin.abort()
               accountStore.cleanupPendingAccountHome(pendingId)
             },
           })
         }
 
-        if (!profile) {
-          throw new AccountLoginError('未找到该账号，请刷新页面后重试', 404)
-        }
         const env = multiAccountPool.getAccountEnv(profile.id)
         return await loginManager.startLogin({
           accountId: profile.id,
@@ -766,7 +763,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
           cwd,
         })
       },
-      submitAccountLoginCode: async (loginId, code) => await loginManager.submitCode(loginId, code),
+      submitAccountLoginCode: async (loginId, code, stepVersion) => await loginManager.submitCode(loginId, code, stepVersion),
       cancelAccountLogin: (loginId) => loginManager.cancelLogin(loginId),
     })
   })

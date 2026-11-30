@@ -92,7 +92,8 @@ src/
 
 ### 环境要求
 - **Node.js `>= 24`**
-- Antigravity CLI（**`agy >= 1.5`**）—— 如尚未安装，可在 DSH Web 打开 **Antigravity ACP** 控制台，使用内置的 **「一键环境检查与安装 `agy`」**（支持可选代理）和 **面板内 Google 交互式登录向导** 直接完成准备，全程无需手动打开终端。
+- Antigravity CLI（**`agy >= 1.5`**）—— 如尚未安装，可在 DSH Web 打开 **Antigravity ACP** 控制台，使用内置的 **「一键环境检查与安装 `agy`」**（支持可选代理）来安装 CLI。个人号可在网页发起 Google 授权；企业号需在 DSH 所在机器的终端完成登录。
+- **至少配置一个显式账号** —— 插件**不会**自动生成并借用本机终端 `agy` 登录态的 `default` 账号。首次使用前，请在 **Antigravity ACP → 账号与配额** 中添加个人号或企业号（或在宿主配置中显式声明 `accounts`）。
 
 ### 从 npm 安装
 
@@ -111,7 +112,7 @@ npm run build
 # 打开 DSH Web → 插件管理 → 安装本地项目目录
 ```
 
-启动或重启 `dsh web` 后，在任意聊天框输入：
+启动或重启 `dsh web` 后，先在 **Antigravity ACP → 账号与配额** 添加账号（若未通过宿主 `accounts` 配置），再在任意聊天框输入：
 - `/agy-acp`（或 `/agy-acp status`）：查看活跃连接、恢复索引、反向 MCP 统计、出口合规与 Token 概览
 - `/agy-acp doctor`：执行 5 步只读、沙箱隔离且自动脱敏的环境自检
 
@@ -140,7 +141,10 @@ npm run build
 - **4 链路统一守门与漏网 400 瞬时熔断**：覆盖主对话（新建与长连接复用）、辅助调用、模型目录探测与配额查询。支持 `block`（默认）/ `strict` / `warn` / `off` 四档策略；一旦代理漂移触发上游 `400 FAILED_PRECONDITION`，立即销毁旧子进程（释放固定 Go HTTP/2 连接）、触发 60 秒本地熔断并保留 `SessionIndex` 供多账号无缝切号恢复。
 
 ### 5. 多账号配额池、面板内引导登录与 TOS 隔离
-- **控制台一键 OAuth 加号与隔离多账号管理**（`src/runtime/account-store.ts`、`src/runtime/account-login.ts`）：在「账号与配额」页点击 **「+ 添加账号」** 即可直接弹出 Google OAuth 授权页，无需预先手填账号名称或 ID；粘回授权码完成登录后自动识别 Google 邮箱并命名，原子落盘至 `~/.dsh/agy-acp/accounts.json`（`0600` 权限）与独立隔离目录 `~/.dsh/agy-acp/accounts/<id>` 并即时热生效（中途取消自动清理临时目录、不留空壳）。随时支持展开设置专属代理、改名、启停或删除。
+- **控制台一键 OAuth 加号与隔离多账号管理**（`src/runtime/account-store.ts`、`src/runtime/account-login.ts`）：在「账号与配额」页点击 **「+ 添加个人号」** 即可直接弹出 Google OAuth 授权页，无需预先手填账号名称或 ID；粘回授权码完成登录后自动识别 Google 邮箱并命名，原子落盘至 `~/.dsh/agy-acp/accounts.json`（`0600` 权限）与独立隔离目录 `~/.dsh/agy-acp/accounts/<id>` 并即时热生效（中途取消自动清理临时目录、不留空壳）。随时支持展开设置专属代理、改名、启停或删除。
+- **添加或重新登录企业号（GCP 项目）**：企业号网页交互向导已停用。在账号面板获取隔离登录命令，在 **DSH 所在机器**的终端执行（远程部署才需要 SSH）。在自己的浏览器打开这次终端显示的 Google 链接，把新授权码粘回同一终端，完成企业订阅或项目选择；然后回面板点「刷新接管」。只有企业身份和可用模型通过核验，账号才会标为已验证。不需要重登已在使用的企业号。
+- **Windows 兼容范围看宿主，不看浏览器**：Windows 电脑可以使用 Linux 服务器上的面板，并通过 SSH 在该服务器执行命令。DSH 若直接运行在 Windows 上，目前不支持企业号终端登录（不提供 PowerShell / CMD 命令）。个人号面板走 `agy acp --login`，有 `agy.exe` 查找和 Windows 账号目录适配，但尚未验证原生 Windows 上完整的 Google 授权、账号保存及模型调用；此外，当前 DSH 的原生 Windows 沙箱只提供部分隔离，而插件要求完整隔离：只读模型目录探测和受限权限的对话会被拒绝。建议把 DSH 运行在 Linux，不要为此放宽权限。
+- **显式账号要求与升级说明**：插件已移除自动生成并借用本机终端/钥匙串登录态的 `default` 账号；首次启用必须在面板添加账号或通过宿主配置声明 `accounts`。已有的托管账号与手动配置的宿主账号（含显式配置的宿主 `default` 账号）均会保留，历史用量与会话记录也不改绑。使用自动回退策略的规则仍可借用其他可用账号；指向已移除自动 `default` 的严格规则（`strict`）须在面板重新选择目标账号，不会被改成自动。
 - **一键环境检查与官方 `agy` 安装/升级**（`src/runtime/env-setup.ts`、`src/runtime/doctor.ts`）：控制台顶部自动检测 `agy` 安装状态，支持一键执行 5 项只读环境自检与官方源一键安装/升级（支持填可选代理地址），装完热生效无需重启 DSH。
 - **独立凭据槽与配额权重调度**（`src/runtime/account-pool.ts`、`src/runtime/account-quota.ts`）：非阻塞异步凭据槽租约，支持直连上游配额接口 + 只读 CLI 兜底，开启「配额感知调度」后优先分配高余量账号。
 - **隐藏异常与 TOS 保护**：通过只读 SQLite 轨迹步骤识别伪装成 `end_turn` 的上游错误（`400` / `429` / `TOS_VIOLATION` / `INVALID_THINKING_SIGNATURE`）。命中 `TOS_VIOLATION` 时以最高优先级隔离全模型族并阻断自动故障转移，避免牵连池内其他账号。

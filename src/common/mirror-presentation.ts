@@ -367,6 +367,13 @@ export function skipLeadingRuntimeTimestamps(lines: readonly string[]): number {
   return i
 }
 
+/** Only a terminal tool's structured status is execution evidence; another tool's `code` need not be an exit code. */
+export function structuredTerminalExitCode(call: { name?: string; kind?: string; rawOutput?: unknown }): number | undefined {
+  if (call.kind !== 'execute' && !TERMINAL_TOOL_NAMES.has(normalizeMirrorToolName(call.name))) return undefined
+  const code = firstNumber(asRecord(call.rawOutput), ['exit_code', 'exitCode', 'code'])
+  return code !== undefined && Number.isInteger(code) ? code : undefined
+}
+
 /** Extracts exit code from agy command output header like `Command exited with code 0.` */
 export function extractExitCodeFromText(text: string): number | undefined {
   const lines = text.replace(/\r\n/g, '\n').split('\n')

@@ -45,6 +45,16 @@ export function isDshReverseMcpToolCall(
   return DIRECT_DSH_MCP_TITLE_RE.test(title)
 }
 
+/** Extract a tool name only from an identified reverse-MCP wrapper, never from arbitrary prose. */
+export function dshReverseMcpToolName(tc: Parameters<typeof isDshReverseMcpToolCall>[0]): string | undefined {
+  if (!isDshReverseMcpToolCall(tc)) return undefined
+  const name = tc.name?.trim()
+  if (name && DIRECT_DSH_MCP_NAME_RE.test(name)) return name.slice('mcp_dsh-tools_'.length)
+  const input = asRecord(tc.rawInput) ?? asRecord(tc.args)
+  if (input?.ServerName === 'dsh-tools' && typeof input.ToolName === 'string') return input.ToolName
+  return DIRECT_DSH_MCP_TITLE_RE.exec(tc.title?.trim() ?? '')?.groups?.tool
+}
+
 /** Strictly identifies requests targeting this plugin's own `dsh-tools` reverse MCP server. */
 export function isDshReverseMcpRequest(req: RequestPermissionParams): boolean {
   return isDshReverseMcpToolCall(req.toolCall)

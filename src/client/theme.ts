@@ -772,18 +772,6 @@ const SCOPED_CSS = `
 .agy-acp-account-card:last-child {
   margin-bottom: 0;
 }
-.agy-acp-collapsed-default {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 8px 12px;
-  margin-top: 10px;
-  border-radius: 9px;
-  border: 1px dashed var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
-  background: var(--dsw-alias-card-fill, rgba(127, 127, 127, 0.03));
-}
 .agy-acp-quota-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
@@ -902,6 +890,48 @@ const SCOPED_CSS = `
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 10px 12px;
+}
+.agy-acp-terminal-panel {
+  margin-top: 10px;
+  min-width: 0;
+}
+.agy-acp-terminal-screen {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  max-width: 100%;
+  max-height: 260px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.08));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
+}
+.agy-acp-terminal-screen:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #3b82f6);
+  outline-offset: 2px;
+}
+.agy-acp-terminal-guidance {
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 35%, var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.2)));
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 7%, transparent);
+}
+.agy-acp-terminal-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 10px;
+}
+.agy-acp-terminal-key-btn {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
 }
 
 /* Modal shell */

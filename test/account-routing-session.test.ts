@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { AcpClient } from '../src/acp/client.ts'
 import { resolveConfig } from '../src/common/config.ts'
 import { PROVIDER_ID } from '../src/common/types.ts'
 import { AcpAdapter } from '../src/provider/adapter.ts'
 import { AcpRunStore } from '../src/provider/run-store.ts'
 import { MultiAccountPool } from '../src/runtime/account-pool.ts'
+import { EgressGuard } from '../src/runtime/egress-guard.ts'
+import { policyKey } from '../src/runtime/permission-manager.ts'
 import { SessionIndex } from '../src/runtime/session-index.ts'
 import { AcpSessionPool } from '../src/runtime/session-pool.ts'
 import { fakeHost } from './fixtures/session-policy.ts'
@@ -17,6 +20,136 @@ import { fakeHost } from './fixtures/session-policy.ts'
 const fakeAgy = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
 const gemini = 'gemini-4-neon'
 const claude = 'claude-sonnet-5-5'
+
+const chatOptions = (model = gemini) => ({ provider: PROVIDER_ID, model, sessionId: 'chat',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+}) as GenerateOptions
+const streamChat = async (adapter: AcpAdapter) => {
+  const chunks: StreamChunk[] = []
+  for await (const chunk of adapter.stream(chatOptions())) chunks.push(chunk)
+  return chunks
+}
+
+for (const mode of ['omitted provider', 'empty provider', 'disabled only'] as const) {
+  test(`no enabled accounts (${mode}): no probe, process, retry, or synthetic fallback`, async t => {
+    const accounts = mode === 'disabled only' ? [{ id: 'disabled', enabled: false }] : []
+    const accountProvider = mode === 'omitted provider' ? undefined : new MultiAccountPool({ accounts })
+    const cfg = resolveConfig({ accounts })
+    const prepareArgv = t.mock.fn(fakeHost.prepareArgv)
+    const egressProbe = t.mock.fn(async () => assert.fail('accountless calls must not run an egress probe'))
+    const pool = new AcpSessionPool({ ...fakeHost, accountProvider, getConfig: () => cfg, resolveBin: () => fakeAgy, prepareArgv,
+      egressGuard: new EgressGuard({ probeFn: egressProbe }),
+    })
+    t.after(() => pool.dispose())
+    const setTimeout = t.mock.method(globalThis, 'setTimeout')
+    const missing = /没有已启用的 Antigravity 账号.*添加账号或启用已有账号/
+    const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg })
+    assert.equal(pool.enabledAccountCount(), 0)
+    assert.deepEqual(pool.getStatus().accounts.map(a => [a.id, a.enabled]), accounts.map(a => [a.id, a.enabled]))
+    assert.deepEqual(await pool.refreshModels(), [])
+    assert.deepEqual(await pool.forceRefreshModels(), [])
+    assert.deepEqual(await adapter.listModels(PROVIDER_ID), [])
+    if (accountProvider) await assert.rejects(accountProvider.acquire('chat', gemini), missing)
+    await assert.rejects(pool.getOrCreateSession('chat', process.cwd(), gemini), missing)
+    await assert.rejects(pool.runAuxiliaryPrompt({ model: gemini, systemPromptAppend: '',
+      systemFallbackBlock: { type: 'text', text: 'Review' }, prompt: [{ type: 'text', text: 'Review this' }],
+    }), missing)
+    await assert.rejects(adapter.prepareCall(PROVIDER_ID, gemini), missing)
+    await assert.rejects(adapter.resolveModel(PROVIDER_ID, gemini), missing)
+    await assert.rejects(streamChat(adapter), missing)
+    assert.throws(() => pool.switchActiveAccount('default'), /default.*不存在/)
+    await assert.rejects(pool.checkAccountEgress('default'), /default.*不存在|未找到该账号/)
+    await assert.rejects(pool.refreshAccountQuota('default'), /未找到|不存在/)
+    assert.deepEqual(pool.getStatus().sessions, [])
+    assert.deepEqual(pool.getStatus().models, [])
+    assert.equal(pool.getStatus().connected, false)
+    assert.equal(prepareArgv.mock.callCount(), 0, 'no subprocess can be launched')
+    assert.equal(egressProbe.mock.callCount(), 0)
+    assert.equal(setTimeout.mock.callCount(), 0, 'absence is not a transient error and must not schedule a retry')
+  })
+}
+
+test('a missing legacy default route fails closed in strict mode, but ordinary routes may use an explicit spare', async t => {
+  const cfg = resolveConfig({ accounts: [{ id: 'spare', env: { FAKE_ACCOUNT_TAG: 'spare' } }],
+    modelAccountRouting: { models: { [gemini]: { accountId: 'default', fallback: 'strict' } } },
+  })
+  const accounts = new MultiAccountPool({ accounts: cfg.accounts, modelRouting: cfg.modelAccountRouting })
+  const prepareArgv = t.mock.fn(fakeHost.prepareArgv)
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: accounts, getConfig: () => cfg, resolveBin: () => fakeAgy, prepareArgv })
+  t.after(() => pool.dispose())
+  const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg })
+  const strict = /严格锁定.*default.*不存在/
+  await assert.rejects(adapter.prepareCall(PROVIDER_ID, gemini), strict)
+  await assert.rejects(streamChat(adapter), strict)
+  assert.equal(prepareArgv.mock.callCount(), 0, 'strict routing must not even probe the spare account')
+  assert.equal(accounts.getHealthSnapshots()[0]?.lastUsedAt, null)
+  accounts.setModelRouting({ models: { [gemini]: { accountId: 'default', fallback: 'auto' } } })
+  const chunks = await streamChat(adapter)
+  assert.equal(chunks.find(c => c.type === 'finish')?.reason.kind, 'stop')
+  assert.match(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), /^<spare>/)
+  assert.equal(prepareArgv.mock.callCount(), 1)
+  assert.equal(pool.getStatus().sessions[0]?.accountId, 'spare')
+})
+
+test('a retired strict other-family binding does not block the model menu or unaffected models', async t => {
+  const cfg = resolveConfig({ accounts: [{ id: 'spare', env: { FAKE_ACCOUNT_TAG: 'spare' } }],
+    modelAccountRouting: { families: { other: { accountId: 'default', fallback: 'strict' } } },
+  })
+  const accounts = new MultiAccountPool({ accounts: cfg.accounts, modelRouting: cfg.modelAccountRouting })
+  const prepareArgv = t.mock.fn(fakeHost.prepareArgv)
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: accounts, getConfig: () => cfg, resolveBin: () => fakeAgy, prepareArgv })
+  t.after(() => pool.dispose())
+  const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg })
+  const model = 'some-unknown-model'
+  await assert.rejects(adapter.prepareCall(PROVIDER_ID, model), /严格锁定.*default.*不存在/)
+  await assert.rejects(pool.getOrCreateSession('chat', process.cwd(), model), /严格锁定.*default.*不存在/)
+  assert.equal(prepareArgv.mock.callCount(), 0)
+  assert.ok((await adapter.listModels(PROVIDER_ID)).some(m => m.id === gemini))
+  assert.equal((await adapter.prepareCall(PROVIDER_ID, gemini)).model.id, gemini)
+  const chunks = await streamChat(adapter)
+  assert.equal(chunks.find(c => c.type === 'finish')?.reason.kind, 'stop')
+  assert.match(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), /^<spare>/)
+})
+
+test('an explicit host default never restores or evicts unowned legacy default sessions', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-legacy-default-session-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const disk = path.join(dir, 'native.json')
+  writeFileSync(disk, JSON.stringify({ 'legacy-native': { turns: 41 } }))
+  const indexPath = path.join(dir, 'index.json')
+  const fixture = new SessionIndex({ filePath: indexPath })
+  for (const key of ['legacy', 'unowned']) {
+    fixture.upsert({ dshSessionKey: key, acpSessionId: 'legacy-native', accountId: 'default', cwd: process.cwd(),
+      policyFingerprint: policyKey(fakeHost.readPolicy(key)),
+    })
+  }
+  const sessionIndex = new SessionIndex({ filePath: indexPath })
+  const cfg = resolveConfig({ accounts: [{ id: 'default', label: 'Configured host', env: { FAKE_SESSION_STORE_FILE: disk } }] })
+  const accountProvider = new MultiAccountPool({ accounts: cfg.accounts })
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider, getConfig: () => cfg, resolveBin: () => fakeAgy, sessionIndex })
+  t.after(() => pool.dispose())
+  const load = t.mock.method(AcpClient.prototype, 'sessionLoad')
+  const open = () => pool.getOrCreateSession('legacy', process.cwd(), gemini)
+  assert.equal(sessionIndex.get('legacy')?.accountSource, undefined)
+  const fresh = await open()
+  assert.equal(fresh.session.accountId, 'default')
+  assert.notEqual(fresh.session.acpSessionId, 'legacy-native')
+  assert.equal(fresh.session.resumed, undefined)
+  assert.equal(load.mock.callCount(), 0, 'old native ID was not even sent to the new host subprocess')
+  const saved = new SessionIndex({ filePath: indexPath }).get('legacy')!
+  assert.equal(saved.accountSource, 'host')
+  assert.equal(saved.acpSessionId, fresh.session.acpSessionId)
+
+  pool.invalidate('legacy')
+  const resumed = await open()
+  assert.equal(resumed.session.resumedVia, 'load')
+  assert.equal(resumed.session.acpSessionId, saved.acpSessionId)
+  assert.equal(load.mock.callCount(), 1)
+  pool.evictSessionsForAccount('default')
+  assert.equal(sessionIndex.get('legacy'), undefined)
+  assert.equal(sessionIndex.get('unowned')?.acpSessionId, 'legacy-native')
+  assert.equal(sessionIndex.size, 1)
+})
 
 test('same conversation switches process, disk identity and MCP bridge only across runnable account bindings', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-model-route-'))

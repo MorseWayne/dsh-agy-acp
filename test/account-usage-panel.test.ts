@@ -114,6 +114,17 @@ test('range buttons switch pool KPIs, ranked accounts, shares and model-family d
   assert.match(html, /其他模型 · 5\.0k · 9 次/)
 })
 
+test('historical default and configured host default render separately under their own labels', () => {
+  const live = { ...account, id: 'default', label: 'Configured host', enabled: true, source: 'host' as const }
+  const historic = { ...entry('default', { claude: counter({ inputTokens: 6 }) }, 'Old machine usage'), historical: true }
+  const current = entry('default', { claude: counter({ inputTokens: 4 }) }, 'Stale host label')
+  const ui = dashboard({ accounts: [live], accountUsage: { ...empty, today: windowOf(historic, current) } })
+  const html = ui.html()
+  assertRows(html, [['Old machine usage', '60'], ['Configured host', '40']])
+  assert.match(html, /Old machine usage<[^]*?>历史记录<[^]*?Configured host</)
+  assert.doesNotMatch(html, /Stale host label|已移除/)
+})
+
 test('shares fall back to requests, then rate limits plus failures; failures-only families remain visible', () => {
   const problems = windowOf(entry('a', { gpt: counter({ rateLimited: 1, failed: 2 }) }), entry('b', { claude: counter({ rateLimited: 1 }) }))
   const requests = windowOf(entry('a', { other: counter({ requests: 4 }) }), entry('b', { other: counter({ requests: 1, failed: 2 }) }))

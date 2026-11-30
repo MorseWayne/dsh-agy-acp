@@ -101,7 +101,7 @@ function ruleControls(
       onChange: (fallback: AccountRouteFallback) => onChange({ accountId: id, fallback }),
     }) : null,
     unavailable ? h('span', { className: 'agy-acp-caption agy-acp-route-warning', style: strict ? { color: theme.stateWarn } : undefined },
-      `首选账号${selected ? '已停用' : '已移除'}。${strict ? '严格锁定时可能无法发起请求，请更换账号。' : '将尝试借用其他可用账号。'}`) : null,
+      `首选账号${selected ? '已停用' : '已移除'}。${strict ? '严格锁定不会切到其他账号，请重新选择账号。' : '将尝试借用其他可用账号。'}`) : null,
   )
 }
 

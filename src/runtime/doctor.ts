@@ -78,9 +78,11 @@ function summarizeAccountLine(account: AccountHealthSnapshot, now: number): stri
 export function formatAgyStatusReport(status: StatusSnapshot, now = Date.now()): string {
   const connText = status.connected
     ? `已连接（${sanitizeDiagnosticText(`${status.agentName ?? 'agy'} ${status.agentVersion ?? ''}`.trim(), 80)}）`
-    : status.agentVersion
-      ? `待机中（上次探测 ${sanitizeDiagnosticText(`${status.agentName ?? 'agy'} ${status.agentVersion}`.trim(), 80)}）`
-      : '待机中（首轮对话自动建连）'
+    : !status.accounts.some(account => account.enabled)
+      ? '等待添加或启用账号'
+      : status.agentVersion
+        ? `待机中（上次探测 ${sanitizeDiagnosticText(`${status.agentName ?? 'agy'} ${status.agentVersion}`.trim(), 80)}）`
+        : '待机中（首轮对话自动建连）'
 
   const lines: string[] = [
     `Antigravity ACP 状态概览 (${status.providerId})`,
@@ -125,6 +127,8 @@ export function formatAgyStatusReport(status: StatusSnapshot, now = Date.now()):
     for (const acc of status.accounts) {
       lines.push(summarizeAccountLine(acc, now))
     }
+  } else {
+    lines.push('• 尚未添加账号：请前往「账号与配额」添加账号，或在宿主配置中指定账号。')
   }
 
   if (status.lastError) {
@@ -220,7 +224,7 @@ export async function runAgyDoctor(
 
   // 3. Egress & Geo-fence compliance check across enabled accounts
   try {
-    await deps.pool.checkAccountEgress()
+    if (initialStatus.accounts.some(account => account.enabled)) await deps.pool.checkAccountEgress()
     const afterEgress = deps.pool.getStatus()
     const enabled = afterEgress.accounts.filter((a) => a.enabled)
     const unsupported = enabled.filter((a) => a.egress?.status === 'unsupported')
@@ -259,9 +263,9 @@ export async function runAgyDoctor(
     } else {
       checks.push({
         id: 'egress',
-        level: 'PASS',
+        level: enabled.length ? 'PASS' : 'WARN',
         title: '网络出口与 Google 地域合规',
-        detail: sanitizeDiagnosticText(`全部启用账号出口合规：${summary || '无启用账号'}`, 240),
+        detail: enabled.length ? sanitizeDiagnosticText(`全部启用账号出口合规：${summary}`, 240) : '没有启用的账号，已跳过出口检测。',
       })
     }
   } catch (err) {
@@ -283,7 +287,9 @@ export async function runAgyDoctor(
     enabledBeforeCatalog.length > 0 &&
     enabledBeforeCatalog.every((a) => a.egress?.status === 'unsupported')
 
-  if (latestBeforeCatalog.models.length > 0) {
+  if (!enabledBeforeCatalog.length) {
+    checks.push({ id: 'catalog', level: 'WARN', title: 'ACP 模型目录', detail: '请先在「账号与配额」添加或启用账号；未请求模型目录。' })
+  } else if (latestBeforeCatalog.models.length > 0) {
     checks.push({
       id: 'catalog',
       level: 'PASS',
