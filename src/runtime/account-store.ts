@@ -782,7 +782,10 @@ export class AccountStore {
     const proxyUrl = proxy.value || account.proxyUrl
     const proxyAddress = proxyUrl ? new URL(proxyUrl) : null
     const safeProxy = proxyAddress && !proxyAddress.username && !proxyAddress.password && !proxyAddress.search && !proxyAddress.hash && ['', '/'].includes(proxyAddress.pathname) ? proxyUrl : undefined
-    const proxyArgs = !proxyUrl ? [] : ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY'].map(key => `${key}=${safeProxy ? quote(safeProxy) : '"${AGY_MANUAL_PROXY:?请先在终端安全设置 AGY_MANUAL_PROXY}"'}`)
+    const proxyKeys = ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']
+    const proxyArgs = proxyUrl
+      ? [...proxyKeys.map(key => `${key}=${safeProxy ? quote(safeProxy) : '"${AGY_MANUAL_PROXY:?请先在终端安全设置 AGY_MANUAL_PROXY}"'}`), 'NO_PROXY=localhost,127.0.0.1,::1']
+      : [...proxyKeys,'NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy'].map(key => `\${${key}:+${key}="$${key}"}`)
     const cmd = ['env -i', 'PATH="$PATH"', 'TERM="${TERM:-xterm}"', `HOME=${quote(home)}`, `XDG_CONFIG_HOME=${quote(path.join(home,'.config'))}`, `SSH_CONNECTION=${quote(MANAGED_ACCOUNT_SSH_SENTINEL)}`, 'AGY_ACP_FORCE_FILE_STORAGE=1', 'AGY_CLI_DISABLE_AUTO_UPDATE=1','BROWSER=none', ...proxyArgs, quote(opts.bin ?? 'agy')].join(' ')
     return {accountId:account.id, manualCommand:cmd}
   }

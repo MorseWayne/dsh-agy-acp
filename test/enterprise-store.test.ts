@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -51,6 +52,30 @@ test('manual command is isolated and credential-free; sync reads native data and
   assert.equal(saved.email,email); assert.equal(saved.userTier,'paid'); assert.equal(saved.tierDisplayName,'Enterprise'); assert.equal(saved.gcpProjectId,'from-settings'); assert.equal(saved.authMethod,'oauth-business')
   const home = store.resolveManagedAccountHome(accountId); assert.equal(read(cli(home,'settings.json')).prefs.key,1)
   token(home,true); assert.equal(readAccountAuthFromHome(home).authStatus,'not_logged_in','settings alone are not proof of enterprise entitlement')
+})
+
+test('isolated manual login forwards only terminal proxies unless the account has its own', t => {
+  const {store} = setup(t)
+  const keys = ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy']
+  const inherited = Object.fromEntries(keys.map(k => [k, `fixture ${k} *`]))
+  const dedicated = 'http://proxy.example.test:8080'
+  for (const proxyUrl of [undefined,dedicated]) {
+    const {accountId,manualCommand:cmd} = store.prepareManualEnterpriseLogin({label:'Proxy',proxyUrl,bin:'env'})
+    assert.match(cmd,/^env -i /); assert.doesNotMatch(cmd,/GOOGLE_|GEMINI_API_KEY|CLOUDSDK_|AGY_MANUAL_PROXY/)
+    for (const k of keys) assert.equal(cmd.includes('${'+k+':+'+k+'="$'+k+'"}'),!proxyUrl)
+    if (process.platform === 'win32') continue
+    // Exercise the generated POSIX command with env as the harmless stand-in for agy.
+    const run = (env: NodeJS.ProcessEnv) => execFileSync('sh',['-c',cmd],{encoding:'utf8',env:{PATH:process.env.PATH,GOOGLE_APPLICATION_CREDENTIALS:'fake-secret',...env}}).trim().split('\n')
+    const actual = run(inherited)
+    for (const k of keys) {
+      const value = !proxyUrl ? inherited[k] : k === 'NO_PROXY' ? 'localhost,127.0.0.1,::1' : k === k.toUpperCase() ? dedicated : undefined
+      assert.equal(actual.find(v=>v.startsWith(k+'=')),value === undefined ? undefined : k+'='+value)
+    }
+    assert.ok(!actual.some(v=>v.includes('fake-secret')))
+    assert.ok(actual.includes('HOME='+store.resolvePendingAccountHome('manual-'+accountId)))
+    for (const v of ['AGY_ACP_FORCE_FILE_STORAGE=1','AGY_CLI_DISABLE_AUTO_UPDATE=1','BROWSER=none']) assert.ok(actual.includes(v))
+    if (!proxyUrl) assert.ok(!run({HTTPS_PROXY:''}).some(v => /^(?:https?|all|no)_proxy=/i.test(v)))
+  }
 })
 
 for (const preferred of ['other',null] as const) test(`manual takeover and staged re-login preserve routing (${preferred}), history and nested settings`, t => {

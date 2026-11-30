@@ -199,8 +199,10 @@ export function validateGcpLocation(raw: unknown): Checked<GcpLocationOption> {
 
 export function validateLoginCodeInput(raw: unknown): Checked<string> {
   const invalid = { ok: false as const, error: '请粘贴有效的 Google 授权码或官方回调网址' }
-  if (typeof raw !== 'string' || raw.length > MAX_AUTH_CODE_LEN || CONTROL_CHAR_RE.test(raw)) return invalid
-  let code = raw.trim()
+  if (typeof raw !== 'string' || raw.length > MAX_AUTH_CODE_LEN) return invalid
+  const trimmed = raw.trim()
+  if (CONTROL_CHAR_RE.test(trimmed)) return invalid
+  let code = trimmed
   if (code.startsWith('https://')) {
     try {
       const url = new URL(code)

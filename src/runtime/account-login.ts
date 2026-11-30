@@ -54,6 +54,7 @@ export interface AccountLoginManagerOptions {
   idleExpiryMs?: number
   startTimeoutMs?: number
   exchangeTimeoutMs?: number
+  codeSubmitDelayMs?: number
   log?: (msg: string) => void
 }
 
@@ -195,7 +196,7 @@ export class AccountLoginManager extends EventEmitter {
       try { child = (this.opts.spawnEnterprisePtyFn ?? spawnEnterprisePty)(params.bin, { cwd:params.cwd, env:childEnv }) }
       catch { cleanupOnce(); throw new AccountLoginError('无法启动企业终端，请使用隔离终端登录',503) }
       const wizard = new EnterpriseWizard({ child, snapshot, now:this.now, startMs:this.startTimeoutMs, idleMs:this.idleExpiryMs,
-        exchangeMs:this.exchangeTimeoutMs, watchReady:params.watchEnterpriseReady, ready: params.isEnterpriseReady ?? (() => false), cleanup:cleanupOnce,
+        exchangeMs:this.exchangeTimeoutMs, codeSubmitDelayMs:this.opts.codeSubmitDelayMs, watchReady:params.watchEnterpriseReady, ready: params.isEnterpriseReady ?? (() => false), cleanup:cleanupOnce,
         changed: () => {
           if (this.enterprise?.snapshot === snapshot && ['succeeded','cancelled','failed'].includes(snapshot.state)) {
             this.last = structuredClone(snapshot); this.enterprise = undefined
