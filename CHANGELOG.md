@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [1.0.1] - 2026-11-30
+
+### Fixed
+- **Enterprise PTY Differential Screen Parsing (`agy v1.5.20`)** (`src/runtime/enterprise-screen.ts`, `src/runtime/enterprise-pty-login.ts`): Added a lightweight 40×240 VT100 virtual screen buffer to accurately track partial cursor-move redraws (e.g., 13-byte arrow-key diffs) and match real `agy v1.5.20` onboarding menus (`1. Google OAuth`, `2. Use a Google Cloud project`, `Continue with Google Cloud`, `Select billing model:`, `Select subscription:`, `Choose region:`, and `After authenticating...`). Prevented spinner redraws from resetting active user prompts, separated authorization code write and Enter submit for TUI text-input reliability, and surfaced clearer categorized failure hints.
+- **SSH Terminal Fallback Proxy Passthrough** (`src/runtime/account-store.ts`): When no per-account proxy is configured, `prepareManualEnterpriseLogin` now preserves existing terminal proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`, upper and lower case) via POSIX conditional expansion while still isolating `HOME` and scrubbing ambient Google credentials.
+- **Authorization Code Copy/Paste Tolerance** (`src/common/account-validation.ts`): Trim leading/trailing whitespace and newlines before control-character validation while still rejecting embedded control characters and invalid callback URLs.
+
 ## [1.0.0] - 2026-11-30
 
 ### Added
