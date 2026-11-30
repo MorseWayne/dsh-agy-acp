@@ -8,6 +8,8 @@
 
 **English** · [简体中文](README.zh.md)
 
+Native Windows support is incomplete. We recommend running DSH on Linux. Connecting to a Linux server from a Windows PC via a browser or SSH is unaffected.
+
 [![npm version](https://img.shields.io/npm/v/@morsewayne/dsh-agy-acp?style=flat-square&color=38bdf8)](https://www.npmjs.com/package/@morsewayne/dsh-agy-acp)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A5%2024-34d399?style=flat-square)](https://nodejs.org/)
 [![Antigravity CLI](https://img.shields.io/badge/agy%20acp-%E2%89%A5%201.5-818cf8?style=flat-square)](#quick-start)

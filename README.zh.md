@@ -8,6 +8,8 @@
 
 [English](README.md) · **简体中文**
 
+原生 Windows 支持尚不完整，建议在 Linux 上运行 DSH。使用 Windows 电脑通过浏览器或 SSH 连接 Linux 服务器不受影响。
+
 [![npm version](https://img.shields.io/npm/v/@morsewayne/dsh-agy-acp?style=flat-square&color=38bdf8)](https://www.npmjs.com/package/@morsewayne/dsh-agy-acp)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A5%2024-34d399?style=flat-square)](https://nodejs.org/)
 [![Antigravity CLI](https://img.shields.io/badge/agy%20acp-%E2%89%A5%201.5-818cf8?style=flat-square)](#快速开始)

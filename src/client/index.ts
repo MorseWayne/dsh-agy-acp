@@ -254,12 +254,12 @@ export function SettingsView({
     [applyStatus],
   )
 
+  const compatibilityNote = h('p', { className: 'agy-acp-muted' },
+    '原生 Windows 支持尚不完整，建议在 Linux 上运行 DSH。使用 Windows 电脑通过浏览器或 SSH 连接 Linux 服务器不受影响。')
   if (!status) {
-    return h(
-      'p',
-      { role: 'status', className: 'agy-acp-muted' },
-      stream === 'offline' || failed ? '暂时无法读取 ACP 状态，等待连接恢复。' : '正在读取 ACP 状态…',
-    )
+    return h(React.Fragment, null, compatibilityNote,
+      h('p', { role: 'status', className: 'agy-acp-muted' },
+        stream === 'offline' || failed ? '暂时无法读取 ACP 状态，等待连接恢复。' : '正在读取 ACP 状态…'))
   }
 
   const notice = snapshotNotice({ status, stream })
@@ -283,6 +283,7 @@ export function SettingsView({
           renderConnectionPill(status, stream, notice),
         )
       : null,
+    compatibilityNote,
 
     notice
       ? h('div', { role: 'status', className: 'agy-acp-notice agy-acp-notice--warn' }, notice)
