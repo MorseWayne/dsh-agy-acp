@@ -18,6 +18,8 @@ import type {
   ModelAccountRoutingConfig,
   QuotaBucketState,
 } from '../common/types.ts'
+import { BUSINESS_QUOTA_UNAVAILABLE } from './account-quota.ts'
+import { readAccountAuthFromHome } from './account-store.ts'
 import { detectLinuxCaBundle } from './session-cleanup.ts'
 import type { CredentialSlotLeaseManager } from './credential-lease.ts'
 
@@ -165,7 +167,9 @@ const STRIPPED_ISOLATED_ENV_KEYS = new Set([
   'GOOGLE_CLOUD_QUOTA_PROJECT',
   'GOOGLE_GENAI_USE_VERTEXAI',
   'GCLOUD_PROJECT',
-  'CLOUDSDK_CORE_PROJECT',
+  'CLOUDSDK_CORE_PROJECT', 'DBUS_SESSION_BUS_ADDRESS', 'GOOGLE_CLOUD_REGION', 'GEMINI_API_BASE_URL',
+  'GOOGLE_GEMINI_BASE_URL','GOOGLE_VERTEX_BASE_URL','GOOGLE_CLOUD_ACCESS_TOKEN','GCE_METADATA_HOST',
+  'GCE_METADATA_IP','GOOGLE_API_USE_MTLS_ENDPOINT', 'ANTIGRAVITY_API_URL', 'AGY_GATEWAY_URL',
   'AGY_ACP_CCPA_PROJECT',
   'AGY_ACP_ENABLE_OAUTH',
   'GEMINI_HOME',
@@ -195,7 +199,7 @@ export function buildAccountEnv(profile: AccountProfileConfig): NodeJS.ProcessEn
   const scrubAmbient = Boolean(profile.homeDir || Object.keys(profile.env ?? {}).length)
   for (const [k, v] of Object.entries(process.env)) {
     const upper = k.toUpperCase()
-    if ((scrubAmbient && STRIPPED_ISOLATED_ENV_KEYS.has(upper)) ||
+    if ((scrubAmbient && (STRIPPED_ISOLATED_ENV_KEYS.has(upper) || /^(?:CLOUDSDK_|GOOGLE_GENAI_|AGY_.*GATEWAY|ANTIGRAVITY_.*GATEWAY|GEMINI_.*GATEWAY|GOOGLE_CLOUD_)/.test(upper))) ||
         (profile.homeDir && ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'].includes(upper))) {
       modified = true
       continue
@@ -376,7 +380,9 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     const nextIds = new Set<string>()
     for (const profile of cloned) {
       nextIds.add(profile.id)
-      this.quotaRestrictions.set(profile.id, quotaUnavailable(profile, cloned))
+      const unavailable = quotaUnavailable(profile, cloned)
+      if (!profile.authMethod && !unavailable && profile.homeDir) profile.authMethod = readAccountAuthFromHome(profile.homeDir).authMethod
+      this.quotaRestrictions.set(profile.id, profile.authMethod === 'oauth-business' ? BUSINESS_QUOTA_UNAVAILABLE : unavailable)
       const existing = prevMap.get(profile.id)
       if (existing) {
         existing.profile = profile
@@ -719,6 +725,8 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
         id: acc.profile.id,
         label: acc.profile.label ?? acc.profile.id,
         ...(acc.profile.email ? { email: acc.profile.email } : {}),
+        authMethod:acc.profile.authMethod, authVerification:acc.profile.authVerification,
+        gcpProjectId:acc.profile.gcpProjectId, gcpLocation:acc.profile.gcpLocation, userTier:acc.profile.userTier, tierDisplayName:acc.profile.tierDisplayName,
         isPreferred: this.preferredAccountId === acc.profile.id,
         isEffectiveActive: effectiveActiveId === acc.profile.id,
         enabled: acc.profile.enabled !== false,

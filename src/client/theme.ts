@@ -870,6 +870,34 @@ const SCOPED_CSS = `
   border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
   background: var(--dsw-alias-card-fill, rgba(127, 127, 127, 0.04));
 }
+.agy-acp-wizard-fallback {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px dashed var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.24));
+  background: var(--dsw-alias-card-fill, rgba(127, 127, 127, 0.03));
+}
+.agy-acp-wizard-fallback--highlight {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 50%, transparent);
+  background: var(--dsw-alias-state-warn-tertiary, rgba(245, 158, 11, 0.1));
+}
+.agy-acp-sub-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.2));
+  background: var(--dsw-alias-card-tile-fill, rgba(127, 127, 127, 0.04));
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.agy-acp-sub-option:hover {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 45%, var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25)));
+  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.08));
+}
 .agy-acp-form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));

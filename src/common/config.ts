@@ -68,6 +68,7 @@ function parseAccounts(raw: unknown): AccountProfileConfig[] {
       id,
       ...(typeof rec.label === 'string' && rec.label.trim() ? { label: rec.label.trim() } : {}),
       enabled: parseBool(rec.enabled, true),
+      ...(rec.authMethod === 'oauth-business' || rec.authMethod === 'oauth-personal' ? { authMethod:rec.authMethod } : {}),
       ...(typeof rec.homeDir === 'string' && rec.homeDir.trim() ? { homeDir: rec.homeDir.trim() } : {}),
       ...(Object.keys(env).length > 0 ? { env } : {}),
     })

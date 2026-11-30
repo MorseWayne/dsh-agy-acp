@@ -280,6 +280,14 @@ async function handleRequest(id, method, params) {
     return
   }
 
+  if (method === 'test/late-diagnostics') {
+    for (const sessionId of [params.sessionId, '/private/unmatched-peer-id']) {
+      sendUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PRIVATE_LATE_TEXT' } })
+    }
+    send({ jsonrpc: '2.0', id, result: {} })
+    return
+  }
+
   if (method === 'session/prompt') {
     const sessionId = params?.sessionId
     const sess = sessions.get(sessionId)
@@ -293,6 +301,32 @@ async function handleRequest(id, method, params) {
       .filter((b) => b.type === 'text')
       .map((b) => b.text)
       .join('\n')
+
+    if (promptText.includes('MANY_AUX_DIAGNOSTIC_TOOLS')) {
+      for (let i = 0; i < 258; i++) sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: `private-${i}`, status: 'completed' })
+      for (const i of [0, 257]) sendUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: `private-${i}`, status: 'failed' })
+      sendUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+      return
+    }
+
+    if (promptText.includes('EMPTY_STOP_DIAGNOSTIC')) {
+      sendUpdate(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PRIVATE_THOUGHT' } })
+      const options = [{ kind: 'allow_once', optionId: 'PRIVATE_OPT_1' }, { kind: 'reject_once', optionId: 'PRIVATE_OPT_2' }]
+      for (const [i, cmd] of ['git status', 'git push PRIVATE_ARG'].entries()) {
+        const toolCall = { sessionUpdate: 'tool_call', toolCallId: `PRIVATE_TOOL_${i}`, kind: 'execute',
+          rawInput: { CommandLine: cmd }, locations: [{ path: '/private/test-path' }] }
+        sendUpdate(sessionId, toolCall)
+        const { outcome } = await requestClient('session/request_permission', { sessionId, toolCall, options })
+        const terminal = { ...toolCall, sessionUpdate: 'tool_call_update', status: outcome.optionId === 'PRIVATE_OPT_1' ? 'completed' : 'failed', rawOutput: 'PRIVATE_OUTPUT' }
+        sendUpdate(sessionId, terminal)
+        sendUpdate(sessionId, terminal)
+      }
+      sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'PRIVATE_UNFINISHED', kind: 'other' })
+      await requestClient('session/request_permission', { sessionId, toolCall: { toolCallId: 'interaction_PRIVATE' }, options })
+      send({ jsonrpc: '2.0', id, result: { stopReason: promptText.includes('NONSTANDARD_STOP') ? 'stop' : 'end_turn' } })
+      return
+    }
 
     if (promptText.startsWith('DSH messages received during this turn')) {
       const messages = JSON.parse(promptText.slice(promptText.indexOf('\n') + 1))

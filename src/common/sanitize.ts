@@ -14,6 +14,8 @@ const URL_QUERY_SECRET_RE =
 const KV_SECRET_RE =
   /(^|[\s,{(\[;])(["']?[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|credential|(?:set[_-]?)?cookie|(?:proxy[_-]?)?authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;\])}`"']+)/gi
 
+const OAUTH_URL_RE = /https:\/\/(?:accounts\.google\.com\/|antigravity\.google\/oauth-callback\b)[^\s<>"']*/gi
+const OAUTH_PARAM_RE = /\b(code_challenge|code_verifier|code|state)(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;#}\]]+)/gi
 const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{20,}/g
 const GOOGLE_OAUTH_RE = /\bya29\.[0-9A-Za-z._-]+/g
 const SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{16,}/g
@@ -31,6 +33,8 @@ export function sanitizeDiagnosticText(raw: string, maxChars = 400): string {
     .replace(CONTROL_CHARS_RE, '')
 
   text = text
+    .replace(OAUTH_URL_RE, '[REDACTED]')
+    .replace(OAUTH_PARAM_RE, '$1$2[REDACTED]')
     .replace(AUTH_HEADER_RE, '$1[REDACTED]')
     .replace(COOKIE_HEADER_RE, '$1[REDACTED]')
     .replace(BEARER_BASIC_RE, '$1 [REDACTED]')

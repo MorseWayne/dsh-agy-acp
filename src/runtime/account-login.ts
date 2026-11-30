@@ -3,7 +3,8 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { validateLoginCodeInput } from '../common/account-validation.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
-import type { AccountLoginSessionSnapshot } from '../common/types.ts'
+import type { AccountAuthMethod, AccountLoginSessionSnapshot } from '../common/types.ts'
+import { EnterpriseWizard, spawnEnterprisePty, type SpawnEnterprisePty } from './enterprise-pty-login.ts'
 
 const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/i
 const START_TIMEOUT_MS = 25_000
@@ -17,6 +18,11 @@ export class AccountLoginError extends Error {
 }
 
 export interface StartAccountLoginParams {
+  authMethod?: AccountAuthMethod
+  gcpProjectId?: string
+  gcpLocation?: string
+  isEnterpriseReady?: () => boolean
+  watchEnterpriseReady?: (onChange: () => void) => () => void
   accountId: string
   accountLabel: string
   /** True when this OAuth flow is directly adding a brand-new isolated account without a pre-filled form. */
@@ -32,12 +38,15 @@ export interface StartAccountLoginParams {
    */
   onBeforeSuccess?: (ctx: {
     outputLog: string
+    gcpProjectId?: string
+    gcpLocation?: string
   }) => Promise<{ accountId: string; accountLabel: string } | void> | { accountId: string; accountLabel: string } | void
   /** Optional cleanup hook run when an uncommitted login is cancelled, expired, failed, replaced, or disposed. */
   onCleanup?: () => void
 }
 
 export interface AccountLoginManagerOptions {
+  spawnEnterprisePtyFn?: SpawnEnterprisePty
   /** Test seam for spawning `agy acp --login`. */
   spawnFn?: (bin: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcess
   onLoginSuccess?: (accountId: string) => void | Promise<void>
@@ -104,9 +113,30 @@ export class AccountLoginManager extends EventEmitter {
     this.exchangeTimeoutMs = opts.exchangeTimeoutMs ?? EXCHANGE_TIMEOUT_MS
   }
 
+  private enterprise?: { wizard: EnterpriseWizard; snapshot: AccountLoginSessionSnapshot }
+  private last?: AccountLoginSessionSnapshot
+
   getActiveSnapshot(): AccountLoginSessionSnapshot | null {
-    if (!this.active) return null
-    return { ...this.active.snapshot }
+    const active = this.enterprise?.snapshot ?? this.active?.snapshot
+    return active ? structuredClone(active) : null
+  }
+
+  getPublicSnapshot(): AccountLoginSessionSnapshot | null {
+    const s = this.getActiveSnapshot()
+    if (!s) return null
+    // loginId is a read capability. Never publish the lookup key (even without its URL).
+    return { loginId: '', accountId:s.accountId, accountLabel:s.accountLabel, state:s.state, authMethod:s.authMethod,
+      stepVersion:s.stepVersion, message:'Google 账号登录', startedAt:s.startedAt, expiresAt:s.expiresAt, isNewAccount:s.isNewAccount }
+  }
+
+  getPrivateSnapshot(loginId: string): AccountLoginSessionSnapshot | null {
+    const s = this.getActiveSnapshot() ?? this.last
+    return loginId && s?.loginId === loginId ? structuredClone(s) : null
+  }
+
+  async submitStep(loginId: string, step: Record<string, unknown>): Promise<AccountLoginSessionSnapshot> {
+    if (!this.enterprise || this.enterprise.snapshot.loginId !== loginId) throw new AccountLoginError('企业登录会话不存在', 409)
+    try { return await this.enterprise.wizard.step(step) } catch { throw new AccountLoginError('当前阶段、版本或参数无效，请重新查询登录状态', 409) }
   }
 
   async startLogin(params: StartAccountLoginParams): Promise<AccountLoginSessionSnapshot> {
@@ -116,7 +146,11 @@ export class AccountLoginManager extends EventEmitter {
       this.active = null
     }
 
-    const loginId = randomUUID().slice(0, 12)
+    if (this.enterprise?.snapshot.state === 'verifying') { params.onCleanup?.(); throw new AccountLoginError('账号正在保存，请稍后重试',409) }
+    this.enterprise?.wizard.cancel()
+    this.enterprise = undefined
+    this.last = undefined
+    const loginId = randomUUID()
     const startedAt = this.now()
     const expiresAt = startedAt + this.idleExpiryMs
     const snapshot: AccountLoginSessionSnapshot = {
@@ -125,6 +159,10 @@ export class AccountLoginManager extends EventEmitter {
       accountLabel: params.accountLabel,
       ...(params.isNewAccount ? { isNewAccount: true } : {}),
       ...(params.proxyDisplay ? { proxyDisplay: params.proxyDisplay } : {}),
+      authMethod: params.authMethod ?? 'oauth-personal',
+      stepVersion: 0,
+      gcpProjectId: params.gcpProjectId,
+      gcpLocation: params.gcpLocation,
       state: 'starting',
       message: '正在生成 Google 授权登录链接…',
       startedAt,
@@ -149,6 +187,31 @@ export class AccountLoginManager extends EventEmitter {
       ...(params.env ?? process.env),
       AGY_CLI_DISABLE_AUTO_UPDATE: '1',
       BROWSER: 'none',
+    }
+
+    if (params.authMethod === 'oauth-business') {
+      if (!params.env?.HOME || !params.env.SSH_CONNECTION) { cleanupOnce(); throw new AccountLoginError('企业登录必须使用隔离 HOME',400) }
+      let child: ChildProcess
+      try { child = (this.opts.spawnEnterprisePtyFn ?? spawnEnterprisePty)(params.bin, { cwd:params.cwd, env:childEnv }) }
+      catch { cleanupOnce(); throw new AccountLoginError('无法启动企业终端，请使用隔离终端登录',503) }
+      const wizard = new EnterpriseWizard({ child, snapshot, now:this.now, startMs:this.startTimeoutMs, idleMs:this.idleExpiryMs,
+        exchangeMs:this.exchangeTimeoutMs, watchReady:params.watchEnterpriseReady, ready: params.isEnterpriseReady ?? (() => false), cleanup:cleanupOnce,
+        changed: () => {
+          if (this.enterprise?.snapshot === snapshot && ['succeeded','cancelled','failed'].includes(snapshot.state)) {
+            this.last = structuredClone(snapshot); this.enterprise = undefined
+          }
+          this.emit('change')
+        },
+        commit: async () => {
+          const rec = await params.onBeforeSuccess?.({outputLog:'',gcpProjectId:snapshot.gcpProjectId,gcpLocation:snapshot.gcpLocation})
+          if (rec) { snapshot.accountId = rec.accountId; snapshot.accountLabel = rec.accountLabel }
+          markCommitted(); await this.opts.onLoginSuccess?.(snapshot.accountId)
+        },
+      })
+      this.enterprise = { wizard, snapshot }; this.emit('change')
+      const first = await wizard.wait()
+      if (first.state === 'failed') throw new AccountLoginError(first.message,502)
+      return first
     }
 
     let child: ChildProcess
@@ -284,6 +347,7 @@ export class AccountLoginManager extends EventEmitter {
         throw new AccountLoginError('登录流程已被取消', 409)
       }
       snapshot.authUrl = authUrl
+      snapshot.stepVersion = 1
       snapshot.state = 'awaiting_code'
       snapshot.message = params.isNewAccount
         ? '在浏览器完成 Google 授权后，将页面给出的授权码（或跳转后的完整网址）粘贴到下方即可自动添加账号'
@@ -314,6 +378,10 @@ export class AccountLoginManager extends EventEmitter {
     if (!codeChecked.ok) {
       throw new AccountLoginError(codeChecked.error, 400)
     }
+    if (this.enterprise?.snapshot.loginId === loginId) {
+      if (this.enterprise.snapshot.state !== 'awaiting_code') throw new AccountLoginError('当前阶段不接受授权码',409)
+      return await this.enterprise.wizard.code(codeChecked.value)
+    }
     const handle = this.active
     if (!handle || handle.snapshot.loginId !== loginId) {
       throw new AccountLoginError('当前登录会话不存在或已过期，请重新点击「登录」获取新链接', 409)
@@ -323,6 +391,8 @@ export class AccountLoginManager extends EventEmitter {
     }
 
     handle.finalizing = true
+    handle.snapshot.stepVersion = 2
+    delete handle.snapshot.authUrl
     handle.snapshot.state = 'exchanging'
     handle.snapshot.message = '正在向 Google 验证授权码并保存凭据…'
     this.emit('change')
@@ -384,13 +454,14 @@ export class AccountLoginManager extends EventEmitter {
       }
     }
     handle.markCommitted()
+    handle.snapshot.stepVersion = (handle.snapshot.stepVersion ?? 0) + 1
     handle.snapshot.state = 'succeeded'
     handle.snapshot.message = handle.snapshot.isNewAccount
       ? `已成功登录并添加账号「${handle.snapshot.accountLabel}」！`
       : `账号「${handle.snapshot.accountLabel}」登录成功！`
     delete handle.snapshot.authUrl
     const succeeded = { ...handle.snapshot }
-    if (this.active === handle) this.active = null
+    if (this.active === handle) { this.last = succeeded; this.active = null }
     try {
       await this.opts.onLoginSuccess?.(succeeded.accountId)
     } catch (err) {
@@ -401,14 +472,16 @@ export class AccountLoginManager extends EventEmitter {
   }
 
   cancelLogin(loginId?: string): void {
+    if (this.enterprise && (!loginId || loginId === this.enterprise.snapshot.loginId)) this.enterprise.wizard.cancel()
     if (!this.active) return
     if (loginId && this.active.snapshot.loginId !== loginId) return
     this.active.cancel('已取消登录')
-    this.active = null
+    this.last = {...this.active.snapshot, authUrl:undefined}; this.active = null
     this.emit('change')
   }
 
   dispose(): void {
+    this.enterprise?.wizard.cancel()
     if (this.active) {
       this.active.cancel('插件已卸载')
       this.active = null
@@ -418,10 +491,6 @@ export class AccountLoginManager extends EventEmitter {
 }
 
 function extractConciseReason(rawOutput: string): string {
-  const lines = rawOutput
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !OAUTH_URL_RE.test(l) && !/^open this link/i.test(l) && !/^then paste/i.test(l))
-  const last = lines.slice(-2).join(' ')
-  return sanitizeDiagnosticText(last, 200)
+  // The CLI may echo the input code. Only return recognized error classes, never its text.
+  return /\binvalid_grant\b/i.test(rawOutput) ? 'invalid_grant：授权码无效或已过期' : ''
 }

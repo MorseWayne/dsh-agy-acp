@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { ACCOUNT_ID_RE, validateAccountLabel, validateGcpLocation, validateGcpProjectId, validateProxyUrl } from '../common/account-validation.ts'
 import { validateConfigPatchInput } from '../common/config.ts'
 import {
   PROVIDER_ID,
-  type AccountLoginSessionSnapshot,
+  type AccountLoginSessionSnapshot, type AccountAuthMethod,
   type AgyInstallTaskSnapshot,
   type EnvironmentCheckReport,
   type ManagedAccountRecord,
@@ -24,6 +25,19 @@ export interface ConnectionLike {
   requestRejection(request: { readonly headers: IncomingMessage['headers'] }): 401 | 403 | undefined
 }
 
+interface LoginInput { accountId?:string; authMethod?:AccountAuthMethod; label?:string; proxyUrl?:string; gcpProjectId?:string; gcpLocation?:string }
+function loginInput(body:Record<string,unknown>): LoginInput {
+  const {authMethod, accountId} = body
+  if (authMethod !== undefined && authMethod !== 'oauth-business' && authMethod !== 'oauth-personal') throw new AccountLoginError('登录方式无效')
+  if (accountId !== undefined && (typeof accountId !== 'string' || !ACCOUNT_ID_RE.test(accountId))) throw new AccountLoginError('账号 ID 无效')
+  const input: LoginInput = {accountId, authMethod}
+  for (const [key,validate] of [['label',validateAccountLabel],['proxyUrl',validateProxyUrl],['gcpProjectId',validateGcpProjectId],['gcpLocation',validateGcpLocation]] as const) {
+    if (body[key] === undefined) continue
+    const v = validate(body[key]); if (!v.ok) throw new AccountLoginError(v.error); input[key] = v.value
+  }
+  return input
+}
+
 export interface AcpRoutesOptions {
   /** DSH host connection service guarding every HTTP/SSE route. */
   connection?: ConnectionLike
@@ -36,7 +50,11 @@ export interface AcpRoutesOptions {
   updateAccount?: (body: Record<string, unknown>) => Promise<unknown>
   selectAccount?: (accountId: string | null) => Promise<void> | void
   removeAccount?: (accountId: string, opts?: { purgeData?: boolean }) => Promise<void>
-  startAccountLogin?: (input: { accountId?: string; proxyUrl?: string }) => Promise<AccountLoginSessionSnapshot>
+  getPrivateLogin?: (loginId:string) => AccountLoginSessionSnapshot | null
+  submitLoginStep?: (loginId:string, body:Record<string,unknown>) => Promise<AccountLoginSessionSnapshot>
+  prepareManualLogin?: (input: LoginInput) => {accountId:string; manualCommand:string}
+  refreshAuth?: (accountId:string) => Promise<void>
+  startAccountLogin?: (input: LoginInput) => Promise<AccountLoginSessionSnapshot>
   submitAccountLoginCode?: (loginId: string, code: string) => Promise<AccountLoginSessionSnapshot>
   cancelAccountLogin?: (loginId?: string) => void
 }
@@ -637,15 +655,8 @@ export function registerAcpRoutes(
       sendJson(res, 501, { error: '当前运行环境不支持面板内引导登录' })
       return
     }
-    const accountId =
-      typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : undefined
-    const proxyUrl =
-      typeof body.proxyUrl === 'string' && body.proxyUrl.trim() ? body.proxyUrl.trim() : undefined
     try {
-      const login = await opts.startAccountLogin({
-        ...(accountId ? { accountId } : {}),
-        ...(proxyUrl ? { proxyUrl } : {}),
-      })
+      const login = await opts.startAccountLogin(loginInput(body))
       sendJson(res, 200, { ok: true, login, status: pool.getStatus() })
     } catch (err) {
       const status =
@@ -660,7 +671,7 @@ export function registerAcpRoutes(
     }
   })
 
-  addRoute('POST', '/plugins/agy-acp/accounts/login/submit', async (req, res) => {
+  for (const endpoint of ['submit','code']) addRoute('POST', `/plugins/agy-acp/accounts/login/${endpoint}`, async (req, res) => {
     if (!requireJsonContentType(req, res)) return
     let body: Record<string, unknown>
     try {
@@ -691,6 +702,33 @@ export function registerAcpRoutes(
         error: err instanceof AccountLoginError ? err.message : '登录验证失败，请重试',
         status: pool.getStatus(),
       })
+    }
+  })
+
+  addRoute('GET','/plugins/agy-acp/accounts/login/state',(req,res) => {
+    const loginId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('loginId')
+    const login = loginId && opts?.getPrivateLogin?.(loginId)
+    sendJson(res, login ? 200 : 404, login ? {ok:true,login,status:pool.getStatus()} : {error:'登录会话不存在'})
+  })
+
+  for (const endpoint of ['login/step','manual-login/prepare','refresh-auth']) addRoute('POST',`/plugins/agy-acp/accounts/${endpoint}`, async (req,res) => {
+    if (!requireJsonContentType(req,res)) return
+    try {
+      const body = await readJsonBody(req)
+      let result = {}
+      if (endpoint === 'login/step' && opts?.submitLoginStep) {
+        if (typeof body.loginId !== 'string' || !body.loginId || !Number.isSafeInteger(body.stepVersion)) throw new AccountLoginError('缺少登录会话或步骤版本')
+        result = {login: await opts.submitLoginStep(body.loginId,body)}
+      } else if (endpoint === 'manual-login/prepare' && opts?.prepareManualLogin) {
+        result = opts.prepareManualLogin(loginInput(body))
+      } else if (endpoint === 'refresh-auth' && opts?.refreshAuth) {
+        if (typeof body.accountId !== 'string' || !ACCOUNT_ID_RE.test(body.accountId)) throw new AccountLoginError('账号 ID 无效')
+        await opts.refreshAuth(body.accountId)
+      } else { sendJson(res,501,{error:'此环境不支持该操作'}); return }
+      sendJson(res,200,{ok:true,...result,status:pool.getStatus()})
+    } catch (err) {
+      if (err instanceof AccountLoginError || err instanceof AccountStoreError || err instanceof HttpInputError) sendJson(res,err.status,{error:err.message})
+      else sendJson(res,502,{error:'操作未完成，请检查隔离登录环境'})
     }
   })
 

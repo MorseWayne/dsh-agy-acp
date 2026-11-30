@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { boundTailText, copyBoundedText, sanitizeToolPayload } from '../acp/payload-bounds.ts'
 import type { AcpToolCallContentEntry, AcpToolCallUpdate, AcpUsage, SessionUpdatePayload } from '../acp/protocol.ts'
 import { mergeCallUsage, type CallUsage, type CallUsageSource } from '../acp/transcript-usage.ts'
+import { PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
 import { isDshReverseMcpToolCall } from '../runtime/permission-manager.ts'
 
 export interface NormalizedLocation {
@@ -124,9 +125,11 @@ export class AcpRunRecording {
   /** Monotonic next-to-consume index into `items`, preserved across deferred native tool spans. */
   cursor = 0
 
+  readonly diagnostics: PromptDiagnostics
   private released = false
   constructor(id?: string, readonly owner?: string, private readonly preEdit?: (tc: AcpToolCallUpdate) => NormalizedLocation[] | undefined) {
     this.id = id ?? randomUUID().slice(0, 12)
+    this.diagnostics = new PromptDiagnostics(this.id)
   }
 
   /** Explicitly release only after the adapter consumes (or abandons) the final span. */
@@ -287,6 +290,8 @@ export class AcpRunRecording {
       return Promise.reject(reason)
     }
     this.sawThoughtOrTool = true
+    this.diagnostics.textCharsSinceTool = 0
+    this.diagnostics.reverseMcpCalls++
     this.flushUsage()
     const itemIndex = this.items.length
     return new Promise<DelegatedMcpResult>((resolve, reject) => {
@@ -446,7 +451,13 @@ export class AcpRunRecording {
   }
 
   pushUpdate(update: SessionUpdatePayload): number {
-    if (this.settled) return this.items.length - 1
+    if (this.settled) {
+      this.diagnostics.late(update)
+      return this.items.length - 1
+    }
+    // A response followed by a notification in the same stdout read can precede our .then().
+    // The client already counted that notification as late. Deliver it as before, not as timely text.
+    if (!this.diagnostics.responded) this.diagnostics.observe(update)
     const idx = this.items.length
     let storedUpdate: SessionUpdatePayload = { sessionUpdate: boundTailText(update.sessionUpdate, 128) }
     if (update.sessionUpdate === 'usage_update') {
@@ -502,6 +513,7 @@ export class AcpRunRecording {
       this.stepToToolCallId.set(idx, toolCallId)
 
       let merged = this.toolCalls.get(toolCallId)
+      const previous = this.suppressedMcpToolCallIds.has(toolCallId) ? undefined : merged?.status
       if (!merged) {
         const initialStatus = tc.status ?? 'in_progress'
         merged = {
@@ -543,6 +555,7 @@ export class AcpRunRecording {
         this.suppressedMcpToolCallIds.add(toolCallId)
         this.deferredNativeToolIds.delete(toolCallId)
       }
+      if (!this.diagnostics.responded) this.diagnostics.tool(previous, this.suppressedMcpToolCallIds.has(toolCallId) ? undefined : merged.status)
     }
 
     this.items.push({ kind: 'update', update: storedUpdate })

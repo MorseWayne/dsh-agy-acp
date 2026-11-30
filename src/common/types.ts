@@ -21,7 +21,21 @@ export type AccountSource = 'default' | 'host' | 'managed'
 
 export type AccountAuthStatus = 'logged_in' | 'not_logged_in' | 'unknown'
 
-export interface ManagedAccountRecord {
+export type AccountAuthMethod = 'oauth-personal' | 'oauth-business'
+export type AccountVerificationStatus = 'verified' | 'local_only' | 'unverified'
+export type GcpLocationOption = 'global' | 'us' | 'eu'
+
+export interface AccountAuthMetadata {
+  authMethod?: AccountAuthMethod
+  gcpProjectId?: string
+  gcpLocation?: string
+  userTier?: string
+  tierDisplayName?: string
+  authVerification?: AccountVerificationStatus
+}
+
+export interface ManagedAccountRecord extends AccountAuthMetadata {
+  authStatus?: AccountAuthStatus
   email?: string
   id: string
   label: string
@@ -32,7 +46,7 @@ export interface ManagedAccountRecord {
   updatedAt: number
 }
 
-export interface AccountProfileConfig {
+export interface AccountProfileConfig extends AccountAuthMetadata {
   email?: string
   id: string
   label?: string
@@ -94,7 +108,7 @@ export interface AccountEgressSnapshot {
   reason?: string
 }
 
-export interface AccountHealthSnapshot {
+export interface AccountHealthSnapshot extends AccountAuthMetadata {
   email?: string
   isPreferred?: boolean
   isEffectiveActive?: boolean
@@ -168,7 +182,15 @@ export interface AccountLoginSessionSnapshot {
   isNewAccount?: boolean
   /** Redacted proxy URL used for this login session, when specified. */
   proxyDisplay?: string
-  state: 'starting' | 'awaiting_code' | 'exchanging' | 'succeeded' | 'failed' | 'cancelled'
+  authMethod?: AccountAuthMethod
+  state: 'starting' | 'awaiting_code' | 'exchanging' | 'awaiting_subscription' | 'awaiting_project' | 'awaiting_self_assign' | 'verifying' | 'succeeded' | 'failed' | 'cancelled'
+  stepVersion?: number
+  subscriptions?: Array<{ id: string; label: string; projectId?: string; location?: string; detail?: string }>
+  canEnterProjectManually?: boolean
+  selfAssignPrompt?: string
+  manualCommand?: string
+  gcpProjectId?: string
+  gcpLocation?: string
   authUrl?: string
   message: string
   startedAt: number
@@ -397,6 +419,7 @@ export interface AccountFailureOptions {
 }
 
 export interface AccountProvider {
+  getProfile?(accountId: string): AccountProfileConfig | undefined
   setModelRouting?(routing: ModelAccountRoutingConfig | undefined): void
   getModelRouting?(): ModelAccountRoutingConfig | undefined
   shouldSwitchSessionAccount?(currentAccountId: string, model: string, excludeAccountIds?: ReadonlySet<string>): boolean

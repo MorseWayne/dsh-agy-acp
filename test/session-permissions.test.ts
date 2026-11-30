@@ -39,6 +39,59 @@ test('read-only refuses commands, writes and unknown operations; workspace edits
   assert.equal(asked, 3)
 })
 
+test('delegated custom/never permits only bounded native operations in the workspace sandbox', async () => {
+  const child: SessionPolicy = { ...ws, preset: 'custom', approval: 'never' }
+  const exec = (command: string, extra = {}) => {
+    const request = req('execute')
+    request.toolCall.rawInput = { CommandLine: command, ...extra }
+    return request
+  }
+  let asks = 0
+  const reject = async () => { asks++; return 'rejected' }
+  for (const safe of [req('edit', ['src/a']), req('delete', ['src/a']), req('move', ['src/a', 'src/b']), exec('git status')]) {
+    assert.deepEqual(await decidePermission(safe, () => child, reject, signal(), child), outcome('ok'))
+  }
+  const mcp = req('other'); mcp.toolCall.name = 'mcp_dsh-tools_read'
+  for (const unsafe of [req('edit', ['src/a', '../outside']), req('move', ['src/a', '../b']), req('delete'),
+    exec('git push'), exec('ls', { Cwd: '..' }), exec('ls', { env: { NODE_OPTIONS: '--inspect' } }),
+    exec('echo ' + 'x'.repeat(17_000)), mcp]) {
+    assert.deepEqual(await decidePermission(unsafe, () => child, reject, signal()), outcome('no'))
+  }
+  const question = req('other'); question.toolCall.toolCallId = 'interaction_1'
+  let choices = 0
+  assert.deepEqual(await decidePermission(question, () => child, reject, signal(), child, async () => { choices++; return 'ok' }),
+    { outcome: { outcome: 'cancelled' } })
+  assert.equal(choices, 0)
+  for (const mode of ['read-only', 'danger-full-access'] as const) {
+    assert.deepEqual(await decidePermission(exec('git status'), () => ({ ...child, mode }), reject, signal()), outcome('no'))
+  }
+  assert.equal(asks, 0)
+  for (const preset of ['custom', 'auto']) {
+    const interactive: SessionPolicy = { ...child, preset, approval: 'ask' }
+    assert.deepEqual(await decidePermission(req('edit', ['src/a']), () => interactive, reject, signal()), outcome('no'))
+  }
+  assert.equal(asks, 2)
+})
+
+test('execute inspects environment overrides in both input sources, even in a commandless source', async () => {
+  const child: SessionPolicy = { ...ws, preset: 'custom', approval: 'never' }
+  const command = { CommandLine: 'git status' }
+  const badEnv = { env: { NODE_OPTIONS: '--inspect' } }
+  for (const extra of [badEnv, { ...command, ...badEnv }, { Environment: null }, { ENV: ['x=1'] },
+    { env: { CI: { nested: true } } }, { Env: { 'bad=name': 'value' } }]) {
+    for (const [rawInput, args] of [[command, extra], [extra, command]] as const) {
+      const request = req('execute')
+      Object.assign(request.toolCall, { rawInput, args })
+      assert.equal(extractExecuteCommand(request)?.hasDangerousEnv, true)
+      assert.deepEqual(await decidePermission(request, () => child, ask, signal()), outcome('no'))
+    }
+  }
+  const benign = req('execute')
+  Object.assign(benign.toolCall, { rawInput: command, args: { env: { CI: 'true' } } })
+  assert.equal(extractExecuteCommand(benign)?.hasDangerousEnv, false)
+  assert.deepEqual(await decidePermission(benign, () => child, ask, signal()), outcome('ok'))
+})
+
 test('changing policy or cancelling a pending host approval invalidates a late allowed-once', async () => {
   for (const change of ['cancel', 'switch']) {
     const ac = new AbortController()

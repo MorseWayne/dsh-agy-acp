@@ -4,13 +4,19 @@ import { LOW_QUOTA_THRESHOLD, type AccountHealthSnapshot, type GeoFenceMode, typ
 import {
   activeCooldowns,
   bucketDisplay,
+  formatAccountAuthOutcome,
+  formatAuthMethodBadge,
+  formatAuthVerificationBadge,
   formatEgressBadge,
   formatEgressProbeSource,
+  formatEnterpriseMetaParts,
+  isBusinessAccount,
   lowQuotaWarnings,
   nextAccountExpiry,
   requestAccountAction,
   type AccountActionKind,
 } from './account-display.ts'
+import { refreshAccountAuth } from './panel-actions.ts'
 import { accountAttention } from './runtime-display.ts'
 import { theme } from './theme.ts'
 import { ProgressBar } from './ui-primitives.ts'
@@ -94,10 +100,13 @@ export const AccountCard = React.memo(function AccountCard({
   switching = false,
   hasMultipleAccounts = false,
   startingLogin = false,
+  preparingManualLogin = false,
   autoRefreshing = false,
   autoQuotaError = '',
   onSelect,
   onStartLogin,
+  onManualLogin,
+  onRefreshAuth,
   onEdit,
   onToggleEnabled,
   onRemove,
@@ -110,16 +119,19 @@ export const AccountCard = React.memo(function AccountCard({
   switching?: boolean
   hasMultipleAccounts?: boolean
   startingLogin?: boolean
+  preparingManualLogin?: boolean
   autoRefreshing?: boolean
   autoQuotaError?: string
   applyStatus: (value: StatusSnapshot) => void
   onSelect?: () => void
   onStartLogin?: () => void
+  onManualLogin?: () => void
+  onRefreshAuth?: () => Promise<void> | void
   onEdit?: () => void
   onToggleEnabled?: () => void
   onRemove?: (purgeData: boolean) => void
 }): unknown {
-  const [pending, setPending] = React.useState(null as AccountActionKind | null)
+  const [pending, setPending] = React.useState(null as (AccountActionKind | 'refresh-auth') | null)
   const [feedback, setFeedback] = React.useState('')
   const [confirmDelete, setConfirmDelete] = React.useState(false)
   const [purgeOnDelete, setPurgeOnDelete] = React.useState(true)
@@ -139,6 +151,11 @@ export const AccountCard = React.memo(function AccountCard({
   const { quota, egress } = account
   const lowWarnings = lowQuotaWarnings(quota, now)
   const flag = accountAttention(account, now)
+  const isBusiness = isBusinessAccount(account)
+  const isManagedBusiness = isBusiness && account.source === 'managed'
+  const authMethodBadge = formatAuthMethodBadge(account)
+  const verificationBadge = formatAuthVerificationBadge(account)
+  const enterpriseMetaParts = formatEnterpriseMetaParts(account)
   const egressBadge = formatEgressBadge(egress, geoFenceMode)
   const egressColor =
     egressBadge.tone === 'success'
@@ -148,8 +165,37 @@ export const AccountCard = React.memo(function AccountCard({
         : egressBadge.tone === 'warn'
           ? theme.stateWarn
           : theme.stateIdle
-  const unavailable = account.quotaRefreshUnavailable || (!account.enabled ? '账号已停用。' : undefined)
+  const unavailable =
+    account.quotaRefreshUnavailable ||
+    (isBusiness ? '企业号不适用个人配额轮询，配额由对应 Google Cloud 项目管理。' : undefined) ||
+    (!account.enabled ? '账号已停用。' : undefined)
   const isRefreshingQuota = pending === 'refresh' || autoRefreshing
+
+  const handleRefreshAuth = async (): Promise<void> => {
+    if (locked.current) return
+    locked.current = true
+    setPending('refresh-auth')
+    setFeedback('')
+    try {
+      if (onRefreshAuth) {
+        await onRefreshAuth()
+      } else {
+        const res = await refreshAccountAuth(account.id)
+        if (res.status) applyStatus(res.status)
+        if (res.ok) {
+          const updated = res.status?.accounts.find(a => a.id === account.id)
+          setFeedback(formatAccountAuthOutcome(updated, account.label, { authMethod: account.authMethod, isRefresh: true }))
+        } else {
+          setFeedback(res.error || '刷新认证状态失败，请稍后重试。')
+        }
+      }
+    } catch {
+      setFeedback('刷新认证状态失败，请稍后重试。')
+    } finally {
+      locked.current = false
+      setPending(null)
+    }
+  }
 
   const act = async (action: AccountActionKind): Promise<void> => {
     if (locked.current || (action === 'refresh' && unavailable) || (action === 'egress' && !account.enabled)) return
@@ -230,6 +276,18 @@ export const AccountCard = React.memo(function AccountCard({
         isActive
           ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info' }, '当前使用')
           : null,
+        authMethodBadge
+          ? h(
+              'span',
+              {
+                className:
+                  authMethodBadge.tone === 'info'
+                    ? 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info'
+                    : 'agy-acp-pill agy-acp-pill--sm',
+              },
+              authMethodBadge.label,
+            )
+          : null,
         h(
           'span',
           { className: statusPillClass },
@@ -252,6 +310,19 @@ export const AccountCard = React.memo(function AccountCard({
                   '本机凭据',
                 )
               : null,
+        verificationBadge
+          ? h(
+              'span',
+              {
+                className:
+                  verificationBadge.tone === 'success'
+                    ? 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--success'
+                    : 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--warn',
+                title: verificationBadge.title,
+              },
+              verificationBadge.label,
+            )
+          : null,
       ),
       h(
         'div',
@@ -288,6 +359,34 @@ export const AccountCard = React.memo(function AccountCard({
                 : account.authStatus === 'logged_in' || (account.authStatus === 'unknown' && account.source === 'default')
                   ? '重新登录'
                   : '登录账号',
+            )
+          : null,
+        isManagedBusiness
+          ? h(
+              'button',
+              {
+                type: 'button',
+                disabled: !!pending || !agyFound,
+                title: !agyFound ? '请先在顶部安装 agy CLI' : '重新同步本地隔离凭据并向 Google 在线核验',
+                className: 'agy-acp-btn agy-acp-btn--sm',
+                onClick: () => void handleRefreshAuth(),
+                'aria-label': `刷新 ${account.label} 的认证状态`,
+              },
+              pending === 'refresh-auth' ? '核验中…' : '刷新状态',
+            )
+          : null,
+        isManagedBusiness && onManualLogin
+          ? h(
+              'button',
+              {
+                type: 'button',
+                disabled: !!pending || preparingManualLogin || !agyFound,
+                title: !agyFound ? '请先在顶部安装 agy CLI' : '生成隔离目录的 SSH 终端登录命令（兜底）',
+                className: 'agy-acp-btn agy-acp-btn--sm',
+                onClick: onManualLogin,
+                'aria-label': `终端登录 ${account.label}`,
+              },
+              preparingManualLogin ? '准备中…' : '终端登录',
             )
           : null,
         h(
@@ -433,6 +532,17 @@ export const AccountCard = React.memo(function AccountCard({
       ].filter(Boolean).join(' · '),
     ),
 
+    enterpriseMetaParts.length > 0
+      ? h(
+          'div',
+          {
+            className: 'agy-acp-caption',
+            style: { marginTop: '4px', color: theme.textSecondary },
+          },
+          enterpriseMetaParts.join(' · '),
+        )
+      : null,
+
     account.source === 'default' && account.enabled && hasMultipleAccounts
       ? h(
           'div',
@@ -573,15 +683,17 @@ export const AccountCard = React.memo(function AccountCard({
               ),
             ),
           )
-        : h(
-            'div',
-            { className: 'agy-acp-caption', style: { marginTop: '4px' } },
-            quota
-              ? '本次查询没有返回配额窗口。'
-              : isRefreshingQuota
-                ? '正在自动获取配额…'
-                : '暂无配额样本。' + (unavailable ? '' : '点击「刷新配额」查询此账号的余量。'),
-          ),
+        : isBusiness && !quota
+          ? null
+          : h(
+              'div',
+              { className: 'agy-acp-caption', style: { marginTop: '4px' } },
+              quota
+                ? '本次查询没有返回配额窗口。'
+                : isRefreshingQuota
+                  ? '正在自动获取配额…'
+                  : '暂无配额样本。' + (unavailable ? '' : '点击「刷新配额」查询此账号的余量。'),
+            ),
     ),
 
     feedback || (!quota && autoQuotaError)

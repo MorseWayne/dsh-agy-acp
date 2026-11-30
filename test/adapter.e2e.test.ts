@@ -8,11 +8,13 @@ import { fileURLToPath } from 'node:url'
 import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { AcpClient } from '../src/acp/client.ts'
 import { resolveConfig } from '../src/common/config.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../src/common/types.ts'
 import { AcpAdapter } from '../src/provider/adapter.ts'
 import { defineAgyAcpMirrorTool } from '../src/provider/mirror-tool.ts'
 import { AcpRunStore } from '../src/provider/run-store.ts'
+import { decidePermission, type SessionPolicy } from '../src/runtime/permission-manager.ts'
 import { MultiAccountPool } from '../src/runtime/account-pool.ts'
 import { EgressGuard } from '../src/runtime/egress-guard.ts'
 import { SessionIndex } from '../src/runtime/session-index.ts'
@@ -30,7 +32,7 @@ async function collectChunks(iterable: AsyncIterable<StreamChunk>): Promise<Stre
   return chunks
 }
 
-function createHarness(overrides: Pick<SessionPoolDeps, 'accountProvider' | 'onPermission'> = {}) {
+function createHarness(overrides: Partial<Pick<SessionPoolDeps, 'accountProvider' | 'onPermission' | 'log' | 'readPolicy'>> = {}) {
   const cfg = resolveConfig({
     enabled: true,
     requestTimeoutMs: 10_000,
@@ -54,6 +56,7 @@ function createHarness(overrides: Pick<SessionPoolDeps, 'accountProvider' | 'onP
     getConfig: () => cfg,
     pool,
     runs,
+    log: overrides.log,
   })
   const mirrorTool = defineAgyAcpMirrorTool(runs)
   return { adapter, pool, cfg, runs, mirrorTool, permissionLog }
@@ -105,6 +108,69 @@ test('AcpAdapter.stream() reuses persistent ACP session across multi-turn conver
   } finally {
     pool.dispose()
   }
+})
+
+test('empty tool turns keep stop semantics and report only redacted, per-prompt counts', async t => {
+  const logs: string[] = []
+  const sessionKey = 'b7267ca7-7eeb-4174-af17-d886b420def0', model = 'gemini-4-neon'
+  const readPolicy = (sessionId: string): SessionPolicy => ({ sessionId, workspaceRoot: process.cwd(), mode: 'workspace-write', preset: 'custom', approval: 'never' })
+  const { adapter, pool, runs } = createHarness({ log: msg => logs.push(msg), readPolicy,
+    onPermission: (req, key, signal, launch, opts) => decidePermission(req, () => readPolicy(key), async () => 'rejected', signal, launch, undefined, opts) })
+  t.after(() => pool.dispose())
+  const { client, session } = await pool.getOrCreateSession(sessionKey, process.cwd(), model)
+  const prompts = t.mock.method(client, 'sessionPrompt')
+  const stream = (text: string) => collectChunks(adapter.stream({ sessionId: sessionKey, model, provider: PROVIDER_ID,
+    messages: [{ role: 'user', content: [{ type: 'text', text }] }] } as GenerateOptions))
+  const warnings = () => logs.filter(line => line.startsWith('ACP prompt warning ')).map(line => JSON.parse(line.slice('ACP prompt warning '.length)))
+  for (const stopReason of ['end_turn', 'stop']) {
+    const result = await stream('EMPTY_STOP_DIAGNOSTIC PRIVATE_PROMPT ' + (stopReason === 'stop' ? 'NONSTANDARD_STOP' : ''))
+    assert.equal(result.some(c => c.type === 'text-delta'), false)
+    assert.equal(result.find(c => c.type === 'finish')?.reason.kind, 'stop')
+    const warning = warnings().at(-1)
+    const rec = runs.get(warning.runId)!
+    assert.ok(rec?.isSettled)
+    assert.deepEqual(warning, { sessionKey, runId: rec.id, accountId: 'default', model, mode: 'workspace-write', preset: 'custom', approval: 'never',
+      stopReason, aborted: false, emptyConclusion: true, textChunks: 0, textChars: 0, textCharsSinceTool: 0, thoughtChunks: 1, thoughtChars: 'PRIVATE_THOUGHT'.length,
+      nativeTools: 3, completed: 1, failed: 1, unfinished: 1, reverseMcpCalls: 0, permissionRequests: 3, allowed: 1, denied: 1, cancelled: 1,
+      otherSelections: 0, lateUpdates: 0, lateActivityUpdates: 0, lateTextChars: 0 })
+    // A protocol barrier after recording cleanup; the pool still has its metadata listener.
+    await client.request('test/late-diagnostics', { sessionId: session.acpSessionId })
+    assert.equal(rec.diagnostics.lateUpdates, 1)
+    assert.equal(rec.diagnostics.lateTextChars, 'PRIVATE_LATE_TEXT'.length)
+    assert.equal(rec.diagnostics.textChars, 0)
+    assert.ok(logs.includes(`ACP post-response update runId=${rec.id} lateUpdates=1 lateTextChars=17`))
+  }
+  assert.ok(logs.includes('ACP model/tool update without a matching session listener'))
+  const normal = await stream('PRIVATE_NORMAL_TEXT')
+  assert.ok(normal.some(c => c.type === 'text-delta' && c.text.includes('PRIVATE_NORMAL_TEXT')))
+  assert.equal(warnings().length, 2)
+  assert.notEqual(warnings()[0].runId, warnings()[1].runId)
+  assert.equal(prompts.mock.callCount(), 3) // no prompt was replayed
+  assert.doesNotMatch(logs.join('\n'), /PRIVATE_|git (?:push|status)|\/private\/|EMPTY_STOP_DIAGNOSTIC/)
+})
+
+test('auxiliary tool diagnostics are opt-in and bounded without dropping streamed updates', async t => {
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt')
+  const logs: string[] = []
+  for (const enabled of [false, true]) {
+    const { pool } = createHarness(enabled ? { log: msg => logs.push(msg) } : {})
+    let toolFrames = 0
+    try {
+      await pool.runAuxiliaryPrompt({ model: 'gemini-4-neon', systemPromptAppend: '', systemFallbackBlock: { type: 'text', text: 'system' },
+        prompt: [{ type: 'text', text: 'MANY_AUX_DIAGNOSTIC_TOOLS' }],
+        onUpdate: update => { if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') toolFrames++ } })
+      assert.equal(toolFrames, 260)
+      assert.equal(Boolean(prompts.mock.calls.at(-1)?.arguments[2]), enabled)
+    } finally { pool.dispose() }
+  }
+  const warnings = logs.filter(line => line.startsWith('ACP prompt warning '))
+  assert.equal(warnings.length, 1)
+  const summary = JSON.parse(warnings[0]!.slice('ACP prompt warning '.length))
+  assert.equal(summary.nativeTools, 256)
+  assert.equal(summary.completed, 255)
+  assert.equal(summary.failed, 1)
+  assert.equal(summary.droppedToolFrames, 3) // excess IDs, not unique calls: repeated dropped frames count too
+  assert.doesNotMatch(warnings[0]!, /private-/)
 })
 
 async function assertMirrorContinuation(format: 'legacy' | 'tool role' | 'runtime-context' | 'time-context') {

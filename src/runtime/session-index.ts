@@ -216,6 +216,13 @@ export class SessionIndex {
     return existed
   }
 
+  deleteAccount(accountId: string): void {
+    this.ensureLoaded()
+    let changed = false
+    for (const [key, binding] of this.entries) if (binding.accountId === accountId) { this.entries.delete(key); changed = true }
+    if (changed) this.flushBestEffort()
+  }
+
   clear(): void {
     this.loaded = true
     this.entries.clear()

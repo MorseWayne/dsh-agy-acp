@@ -28,6 +28,9 @@ export interface JsonRpcResponse {
   error?: JsonRpcError
 }
 
+export interface AuthenticateParams { methodId: string; _meta?: Record<string, unknown> }
+export interface AuthenticateResult { _meta?: Record<string, unknown> }
+
 export interface InitializeParams {
   protocolVersion: number
   clientCapabilities: {

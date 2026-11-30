@@ -1,9 +1,10 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { spawnOwnedProcess } from './process-tree.ts'
+import { logDiagnostic, PROMPT_ACTIVITY_UPDATES, type PromptDiagnostics } from './prompt-diagnostics.ts'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type {
-  InitializeParams,
+  AuthenticateParams, AuthenticateResult, InitializeParams,
   InitializeResult,
   JsonRpcId,
   JsonRpcResponse,
@@ -38,6 +39,8 @@ export interface AcpClientOptions {
   defaultTimeoutMs?: number
   clientInfo?: { name: string; version: string }
   onPermission?: PermissionHandler
+  /** Native wrappers may print OAuth state to either pipe, even after the RPC resolves. */
+  privateAuthDiagnostics?: boolean
   onLog?: (msg: string) => void
   onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void
   /** Called on real stdio close, including spawn errors and caller-initiated disposal. */
@@ -48,6 +51,7 @@ interface PendingCall {
   id: JsonRpcId
   method: string
   sessionId?: string
+  diagnostics?: PromptDiagnostics
   timeoutMs: number
   inactivityMode: boolean
   pausedCount: number
@@ -119,24 +123,6 @@ const EXIT_CLOSE_FALLBACK_MS = 250
 const CANCEL_GRACE_MS = 2_000
 // Missing terminal tool notifications must not disable liveness indefinitely.
 const TOOL_GRACE_MS = 30 * 60_000
-// Output of the running prompt. Session metadata notifications (`session_info_update`,
-// `usage_update`, `available_commands_update`, `config_option_update`) do not reset inactivity.
-const PROMPT_ACTIVITY_UPDATES: ReadonlySet<string> = new Set([
-  'agent_message',
-  'agent_message_chunk',
-  'agent_thought',
-  'agent_thought_chunk',
-  'tool_call',
-  'tool_call_update',
-  'tool_call_content_chunk',
-  'terminal_output_chunk',
-  'terminal_update',
-  'plan',
-  'plan_update',
-  'plan_removed',
-  'compaction_update',
-  'compaction_summary_chunk',
-])
 
 /**
  * Bidirectional JSON-RPC 2.0 client over stdio for `agy acp`.
@@ -150,10 +136,15 @@ export class AcpClient {
   private spawnedPid?: number
   get pid(): number | undefined { return this.spawnedPid }
 
+  // One persistent process per DSH session. Retain only the most recent response's counters,
+  // never its recording, and never attribute frames across a new prompt on the same session.
+  private lastResponse?: { sessionId: string; diagnostics: PromptDiagnostics; warned: boolean }
+  private warnedUnmatched = false
   private nextId = 1
   private readonly pending = new Map<JsonRpcId, PendingCall>()
   private readonly sessionListeners = new Map<string, Set<UpdateListener>>()
   private readonly globalListeners = new Set<(notif: SessionUpdateNotification) => void>()
+  private hideRawDiagnostics = false
   private stderrRing: string[] = []
   private stderrBytes = 0
   private stderrTotalChars = 0
@@ -197,6 +188,8 @@ export class AcpClient {
     this.disposedByCaller = false
     this.exitSettled = false
     this.lastExitError = null
+    this.lastResponse = undefined
+    this.warnedUnmatched = false
     this.stderrRing = []
     this.stderrBytes = 0
     this.stderrTotalChars = 0
@@ -214,6 +207,7 @@ export class AcpClient {
     })
 
     child.stderr.on('data', (chunk: Buffer) => {
+      if (this.opts.privateAuthDiagnostics || this.hideRawDiagnostics) return
       if (this.child !== child) return
       const text = chunk.toString('utf8')
       const bytes = Buffer.byteLength(text, 'utf8')
@@ -294,7 +288,7 @@ export class AcpClient {
     method: string,
     params?: unknown,
     timeoutMs?: number,
-    options?: { sessionId?: string; inactivity?: boolean },
+    options?: { sessionId?: string; inactivity?: boolean; diagnostics?: PromptDiagnostics },
   ): Promise<T> {
     if (!this.isRunning || !this.child) {
       if (!this.disposedByCaller) {
@@ -320,6 +314,7 @@ export class AcpClient {
         id,
         method,
         sessionId: options?.sessionId,
+        diagnostics: options?.diagnostics,
         timeoutMs: limit,
         inactivityMode: Boolean(options?.inactivity),
         pausedCount: 0,
@@ -432,6 +427,17 @@ export class AcpClient {
     }, 15_000)
   }
 
+  async authenticate(params: AuthenticateParams | AuthenticateParams['methodId']): Promise<AuthenticateResult> {
+    const input = typeof params === 'string' ? {methodId:params} : params
+    const business = input.methodId === 'oauth-business'
+    if (business) this.hideRawDiagnostics = true
+    try { return await this.request<AuthenticateResult>('authenticate', input, 30_000) }
+    catch (err) {
+      if (business) throw new Error('企业 ACP 身份核验未通过，请检查 CLI 版本、登录状态和网络')
+      throw err
+    }
+  }
+
   sessionNew(params: SessionNewParams): Promise<SessionNewResult> {
     return this.request<SessionNewResult>('session/new', params, 30_000)
   }
@@ -448,10 +454,12 @@ export class AcpClient {
     return this.request<SessionSetConfigOptionResult>('session/set_config_option', params, 15_000)
   }
 
-  sessionPrompt(params: SessionPromptParams, timeoutMs?: number): Promise<SessionPromptResult> {
+  sessionPrompt(params: SessionPromptParams, timeoutMs?: number, diagnostics?: PromptDiagnostics): Promise<SessionPromptResult> {
+    if (this.lastResponse?.sessionId === params.sessionId) this.lastResponse = undefined
+    this.warnedUnmatched = false
     return this.request<SessionPromptResult>('session/prompt', params, timeoutMs, {
       sessionId: params.sessionId,
-      inactivity: true,
+      inactivity: true, diagnostics,
     })
   }
 
@@ -540,6 +548,7 @@ export class AcpClient {
     try {
       msg = JSON.parse(trimmed) as Record<string, unknown>
     } catch {
+      if (this.opts.privateAuthDiagnostics || this.hideRawDiagnostics) return
       this.opts.onLog?.(`non-JSON stdout from agy acp: ${sanitizeDiagnosticText(trimmed, 200)}`)
       return
     }
@@ -557,6 +566,10 @@ export class AcpClient {
       const entry = this.pending.get(id)!
       this.pending.delete(id)
       if (entry.timer) clearTimeout(entry.timer)
+      if (entry.diagnostics && entry.sessionId) {
+        entry.diagnostics.responded = true // synchronous wire boundary, before Promise reactions
+        this.lastResponse = { sessionId: entry.sessionId, diagnostics: entry.diagnostics, warned: false }
+      }
       const resp = msg as unknown as JsonRpcResponse
       if (resp.error) {
         entry.reject(new AcpRpcError(resp.error.code, resp.error.message, resp.error.data))
@@ -573,6 +586,19 @@ export class AcpClient {
           typeof notif.update.sessionUpdate === 'string') {
         this.touchSessionTimers(notif.sessionId, notif.update)
         const set = this.sessionListeners.get(notif.sessionId)
+        const last = this.lastResponse
+        if (last?.sessionId === notif.sessionId) {
+          last.diagnostics.late(notif.update)
+          // Idle metadata is legitimate. Warn once for actual model/tool activity even if a
+          // persistent metadata listener is the only subscriber left. Never change dispatch.
+          if (!last.warned && PROMPT_ACTIVITY_UPDATES.has(notif.update.sessionUpdate)) {
+            last.warned = true
+            logDiagnostic(this.opts.onLog, `ACP post-response update runId=${last.diagnostics.runId} lateUpdates=${last.diagnostics.lateUpdates} lateTextChars=${last.diagnostics.lateTextChars}`)
+          }
+        } else if (!set && !this.globalListeners.size && !this.warnedUnmatched && PROMPT_ACTIVITY_UPDATES.has(notif.update.sessionUpdate)) {
+          this.warnedUnmatched = true
+          logDiagnostic(this.opts.onLog, 'ACP model/tool update without a matching session listener')
+        }
         if (set) {
           for (const fn of set) {
             try {
@@ -600,6 +626,7 @@ export class AcpClient {
         const owners = [...this.pending.values()].filter(entry => entry.method === 'session/prompt' && entry.sessionId === req?.sessionId)
         const owner = owners.length === 1 ? owners[0] : undefined
         const child = this.child
+        if (owner?.diagnostics) owner.diagnostics.permissionRequests++
         let result: RequestPermissionResult = { outcome: { outcome: 'cancelled' } }
         if (owner && !owner.cancelling && this.opts.onPermission) {
           owner.pausedCount++
@@ -614,6 +641,7 @@ export class AcpClient {
             if (this.pending.get(owner.id) === owner) this.armPendingTimer(owner)
           }
         }
+        owner?.diagnostics?.permission(req, result)
         if (this.child === child) this.writeResponse(id, result)
         return
       }

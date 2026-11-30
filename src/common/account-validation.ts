@@ -1,3 +1,5 @@
+import type { GcpLocationOption } from './types.ts'
+
 export const DEFAULT_ACCOUNT_ID = 'default'
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 export const MAX_ACCOUNT_LABEL_LEN = 64
@@ -184,15 +186,30 @@ export function validateManagedAccountUpdateInput(
   return { ok: true, value: out }
 }
 
-export function validateLoginCodeInput(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
-  if (typeof raw !== 'string') return { ok: false, error: '请粘贴 Google 授权码或回调网址' }
-  const trimmed = raw.trim()
-  if (!trimmed) return { ok: false, error: '授权码不能为空，请粘贴浏览器中显示的内容' }
-  if (CONTROL_CHAR_RE.test(trimmed)) return { ok: false, error: '授权码不能包含换行或控制字符' }
-  if (trimmed.length > MAX_AUTH_CODE_LEN) {
-    return { ok: false, error: '授权码内容过长，请确认粘贴了正确的授权码或回调网址' }
+type Checked<T> = { ok: true; value: T } | { ok: false; error: string }
+
+export function validateGcpProjectId(raw: unknown): Checked<string> {
+  return typeof raw === 'string' && /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(raw) && !CONTROL_CHAR_RE.test(raw)
+    ? { ok: true, value: raw } : { ok: false, error: 'Google Cloud 项目 ID 应为 6–30 位小写字母、数字或短横线，以字母开头，不以短横线结尾' }
+}
+
+export function validateGcpLocation(raw: unknown): Checked<GcpLocationOption> {
+  return raw === 'global' || raw === 'us' || raw === 'eu' ? { ok: true, value: raw } : { ok: false, error: '区域必须是 global、us 或 eu' }
+}
+
+export function validateLoginCodeInput(raw: unknown): Checked<string> {
+  const invalid = { ok: false as const, error: '请粘贴有效的 Google 授权码或官方回调网址' }
+  if (typeof raw !== 'string' || raw.length > MAX_AUTH_CODE_LEN || CONTROL_CHAR_RE.test(raw)) return invalid
+  let code = raw.trim()
+  if (code.startsWith('https://')) {
+    try {
+      const url = new URL(code)
+      if (url.origin !== 'https://antigravity.google' || url.pathname !== '/oauth-callback' || url.username || url.password || url.hash || url.searchParams.has('error') || url.searchParams.getAll('code').length !== 1) return invalid
+      code = url.searchParams.get('code') ?? ''
+    } catch { return invalid }
   }
-  return { ok: true, value: trimmed }
+  // Only the extracted code ever enters stdin; no other callback parameters are forwarded.
+  return /^[A-Za-z0-9._~+/=-]+$/.test(code) && !CONTROL_CHAR_RE.test(code) ? { ok: true, value: code } : invalid
 }
 
 export function getOfficialAgyInstallCommand(platform: string): string {

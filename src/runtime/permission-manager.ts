@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { AcpToolCallUpdate, PermissionOption, RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts'
 
@@ -229,26 +229,69 @@ function normalizePathCase(p: string): string {
   return process.platform === 'win32' ? p.toLowerCase() : p
 }
 
-/** Resolve symlinks up to the nearest existing ancestor so non-existent files are also safely checked. */
-function resolveRealPath(absPath: string): string | null {
-  if (absPath.includes('\0')) return null
-  const resolved = path.resolve(absPath)
-  const tail: string[] = []
-  let current = resolved
+/**
+ * Resolve a path component-by-component without lexically collapsing `..` across symlinks,
+ * and fail closed on dangling/broken symlinks so non-existent targets cannot escape via links.
+ */
+function resolveRealPath(targetPath: string, baseDir?: string): string | null {
+  if (!targetPath || targetPath.includes('\0')) return null
+  if (baseDir !== undefined && baseDir.includes('\0')) return null
 
-  while (true) {
+  let current: string
+  let rest: string
+  if (path.isAbsolute(targetPath)) {
+    const parsedRoot = path.parse(targetPath).root
+    if (!parsedRoot) return null
     try {
-      const real = realpathSync(current)
-      return normalizePathCase(tail.length > 0 ? path.join(real, ...tail.reverse()) : real)
+      current = realpathSync.native(parsedRoot)
+    } catch {
+      current = parsedRoot
+    }
+    rest = targetPath.slice(parsedRoot.length)
+  } else {
+    const resolvedBase = resolveRealPath(path.resolve(baseDir ?? process.cwd()))
+    if (!resolvedBase) return null
+    current = resolvedBase
+    rest = targetPath
+  }
+
+  const segments = rest.split(/[\\/]+/)
+  const missingTail: string[] = []
+
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue
+    if (missingTail.length > 0) {
+      // Fail closed when traversing `..` through a non-existent segment.
+      if (seg === '..') return null
+      missingTail.push(seg)
+      continue
+    }
+    if (seg === '..') {
+      current = path.dirname(current)
+      continue
+    }
+    const next = path.join(current, seg)
+    try {
+      lstatSync(next)
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null
-      const parent = path.dirname(current)
-      if (parent === current) return null
-      tail.push(path.basename(current))
-      current = parent
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        missingTail.push(seg)
+        continue
+      }
+      return null
+    }
+    try {
+      // Resolve existing entries (including symlinks) immediately so any following `..`
+      // applies to the real target; dangling or cyclic symlinks fail here and return null.
+      current = realpathSync.native(next)
+    } catch {
+      return null
     }
   }
+
+  const finalPath = missingTail.length > 0 ? path.join(current, ...missingTail) : current
+  return normalizePathCase(finalPath)
 }
 
 function isWithinRoots(targets: readonly string[], workspaceRoot: string, additionalRoots?: readonly string[]): boolean {
@@ -261,8 +304,7 @@ function isWithinRoots(targets: readonly string[], workspaceRoot: string, additi
   if (resolvedRoots.length === 0) return false
 
   return targets.every((target) => {
-    const absTarget = path.resolve(workspaceRoot, target)
-    const realTarget = resolveRealPath(absTarget)
+    const realTarget = resolveRealPath(target, workspaceRoot)
     if (!realTarget) return false
     return resolvedRoots.some((root) => {
       const rel = path.relative(root, realTarget)
@@ -388,13 +430,13 @@ const DANGEROUS_ENV_KEYS = new Set([
   'PROMPT_COMMAND',
 ])
 
-function hasDangerousEnvOverride(obj: Record<string, unknown> | null): boolean {
-  if (!obj) return false
-  for (const key of ['env', 'Env', 'environment', 'Environment']) {
-    const rec = asRecord(obj[key])
-    if (!rec) continue
-    for (const envKey of Object.keys(rec)) {
-      if (DANGEROUS_ENV_KEYS.has(envKey.toUpperCase())) return true
+function hasDangerousEnvOverride(obj: Record<string, unknown>): boolean {
+  for (const [key, value] of Object.entries(obj)) {
+    if (!/^(?:env|environment)$/i.test(key)) continue
+    const env = asRecord(value)
+    if (!env) return true // only a string-to-string environment is unambiguous
+    for (const [name, val] of Object.entries(env)) {
+      if (!/^[a-z_][a-z0-9_]*$/i.test(name) || typeof val !== 'string' || val.includes('\0') || DANGEROUS_ENV_KEYS.has(name.toUpperCase())) return true
     }
   }
   return false
@@ -459,7 +501,9 @@ export function extractExecuteCommand(req: RequestPermissionParams): ExtractedEx
     const [first, second] = extracted
     if (first!.fullCmd !== second!.fullCmd || first!.cwd !== second!.cwd) return null
   }
-  return extracted[0]!
+  // The peer may put env in an alternate source without repeating CommandLine there.
+  const first = extracted[0]!
+  return first.hasDangerousEnv ? first : { ...first, hasDangerousEnv: sources.some(hasDangerousEnvOverride) }
 }
 
 const LOOPBACK_URL_RE = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|\?|#|$)/i
@@ -775,8 +819,10 @@ function disposition(
   if (kind === 'read' || kind === 'search') return 'allow'
   if (p.mode === 'read-only') return 'deny'
   if (p.mode === 'danger-full-access' && p.preset === 'danger-full-access' && p.approval === 'never') return 'allow'
-  if (p.mode === 'workspace-write' && p.preset === 'workspace-write') {
-    if (opts?.hasReverseMcpBridge !== false && isDshReverseMcpRequest(req)) {
+  // DSH pins delegated approvals to never without preserving the workspace-write preset name.
+  // The full process sandbox is identical; only extend the bounded native operations below.
+  if (p.mode === 'workspace-write' && (p.preset === 'workspace-write' || (p.preset === 'custom' && p.approval === 'never'))) {
+    if (p.preset === 'workspace-write' && opts?.hasReverseMcpBridge !== false && isDshReverseMcpRequest(req)) {
       return 'allow'
     }
     if (kind === 'edit' || kind === 'delete' || kind === 'move') {

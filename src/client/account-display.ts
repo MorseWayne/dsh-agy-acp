@@ -1,5 +1,6 @@
 import {
   LOW_QUOTA_THRESHOLD,
+  type AccountAuthMethod,
   type AccountEgressSnapshot,
   type AccountHealthSnapshot,
   type AccountQuotaSample,
@@ -123,6 +124,94 @@ export function formatEgressBadge(egress: AccountEgressSnapshot | undefined, mod
   }
 }
 
+export function isBusinessAccount(account: Pick<AccountHealthSnapshot, 'authMethod'>): boolean {
+  return account.authMethod === 'oauth-business'
+}
+
+export interface AccountBadgeDisplay {
+  label: string
+  tone: 'info' | 'neutral' | 'success' | 'warn'
+  title?: string
+}
+
+export function formatAuthMethodBadge(
+  account: Pick<AccountHealthSnapshot, 'authMethod'>,
+): AccountBadgeDisplay | null {
+  if (account.authMethod === 'oauth-business') {
+    return { label: '企业号 · GCP', tone: 'info' }
+  }
+  if (account.authMethod === 'oauth-personal') {
+    return { label: '个人号', tone: 'neutral' }
+  }
+  return null
+}
+
+export function formatAuthVerificationBadge(
+  account: Pick<AccountHealthSnapshot, 'authMethod' | 'authVerification'>,
+): AccountBadgeDisplay | null {
+  if (account.authMethod !== 'oauth-business') return null
+  if (account.authVerification === 'verified') {
+    return {
+      label: '已在线验证',
+      tone: 'success',
+      title: '已完成 Google 在线身份核验并同步可用模型列表',
+    }
+  }
+  if (account.authVerification === 'local_only') {
+    return {
+      label: '已保存 · 待在线验证',
+      tone: 'warn',
+      title: '本地凭据已保存，但在线验证待完成；可点击「刷新状态」重试',
+    }
+  }
+  return null
+}
+
+export function formatEnterpriseMetaParts(
+  account: Pick<AccountHealthSnapshot, 'gcpProjectId' | 'gcpLocation' | 'tierDisplayName' | 'userTier'>,
+): string[] {
+  const parts: string[] = []
+  if (account.gcpProjectId?.trim()) parts.push(`项目 ${account.gcpProjectId.trim()}`)
+  if (account.gcpLocation?.trim()) parts.push(`区域 ${account.gcpLocation.trim()}`)
+  const plan = account.tierDisplayName?.trim() || account.userTier?.trim()
+  if (plan) parts.push(`计划 ${plan}`)
+  return parts
+}
+
+export function formatAccountAuthOutcome(
+  account: AccountHealthSnapshot | undefined,
+  fallbackLabel: string,
+  opts?: { isNewAccount?: boolean; authMethod?: AccountAuthMethod; isRefresh?: boolean },
+): string {
+  const label = account?.label || fallbackLabel
+  const isBiz = (opts?.authMethod ?? account?.authMethod) === 'oauth-business'
+  if (isBiz) {
+    if (account?.authVerification === 'verified') {
+      if (opts?.isRefresh) {
+        return `企业号「${label}」已在线验证并刷新模型列表。`
+      }
+      return opts?.isNewAccount
+        ? `企业号「${label}」已在线验证并刷新模型列表，已设为当前使用账号。`
+        : `企业号「${label}」已在线验证并刷新模型列表。`
+    }
+    if (account?.authVerification === 'local_only') {
+      return `企业号「${label}」凭据已保存，在线验证待完成，可在卡片点击「刷新状态」重试。`
+    }
+    if (opts?.isRefresh) {
+      return `企业号「${label}」认证状态已刷新。`
+    }
+    return opts?.isNewAccount
+      ? `企业号「${label}」已完成登录并设为当前使用账号。`
+      : `企业号「${label}」已完成登录。`
+  }
+  if (opts?.isRefresh) {
+    return `账号「${label}」认证状态已刷新。`
+  }
+  return opts?.isNewAccount
+    ? `已成功登录账号「${label}」并设为当前使用账号。`
+    : `账号「${label}」已完成 Google 登录！`
+}
+
 export const AUTO_QUOTA_TTL_MS = 3 * 60_000
 export const AUTO_QUOTA_RETRY_COOLDOWN_MS = 60_000
 
@@ -133,7 +222,7 @@ export function shouldAutoFetchQuota(
   agyFound = true,
   ttlMs = AUTO_QUOTA_TTL_MS,
 ): boolean {
-  if (!agyFound || !account.enabled || account.quotaRefreshUnavailable) return false
+  if (!agyFound || !account.enabled || account.quotaRefreshUnavailable || isBusinessAccount(account)) return false
   if (account.authStatus === 'not_logged_in' || account.tosBlocked || account.egress?.status === 'unsupported') {
     return false
   }

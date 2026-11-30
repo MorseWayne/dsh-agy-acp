@@ -1,18 +1,21 @@
 import { emptyUsageCounter } from '../common/account-usage.ts'
 import type {
+  AccountAuthMethod,
   AccountLoginSessionSnapshot,
   AccountUsageSnapshot,
   UsageCounter,
   AgyInstallTaskSnapshot,
   EnvironmentCheckReport,
+  GcpLocationOption,
   ManagedAccountRecord,
   ModelAccountRoutingConfig,
   StatusSnapshot,
 } from '../common/types.ts'
 import { isValidSnapshot } from './status-store.ts'
 
-interface PostJsonResult<TExtra = Record<string, unknown>> {
+export interface PostJsonResult<TExtra = Record<string, unknown>> {
   ok: boolean
+  httpStatus?: number
   status?: StatusSnapshot
   error?: string
   data?: TExtra
@@ -37,6 +40,7 @@ export async function postJson<TExtra = Record<string, unknown>>(
     }
     return {
       ok: res.ok,
+      httpStatus: res.status,
       ...(isValidSnapshot(data?.status) ? { status: data.status } : {}),
       ...(typeof data?.error === 'string' && data.error.trim() ? { error: data.error.trim() } : {}),
       ...(data ? { data } : {}),
@@ -224,40 +228,211 @@ export async function selectActiveAccount(
   return { ok: res.ok, status: res.status, error: res.error }
 }
 
+export interface StartAccountLoginInput {
+  accountId?: string
+  proxyUrl?: string
+  authMethod?: AccountAuthMethod
+  label?: string
+  gcpProjectId?: string
+  gcpLocation?: GcpLocationOption
+}
+
 export async function startAccountLogin(
-  input?: { accountId?: string; proxyUrl?: string },
+  input?: StartAccountLoginInput,
   request = fetch,
-): Promise<{ ok: boolean; login?: AccountLoginSessionSnapshot; status?: StatusSnapshot; error?: string }> {
+): Promise<{
+  ok: boolean
+  httpStatus?: number
+  login?: AccountLoginSessionSnapshot
+  status?: StatusSnapshot
+  error?: string
+}> {
   const payload: Record<string, unknown> = {}
   if (input?.accountId?.trim()) payload.accountId = input.accountId.trim()
   if (input?.proxyUrl?.trim()) payload.proxyUrl = input.proxyUrl.trim()
+  if (input?.authMethod) payload.authMethod = input.authMethod
+  if (input?.label?.trim()) payload.label = input.label.trim()
+  if (input?.gcpProjectId?.trim()) payload.gcpProjectId = input.gcpProjectId.trim()
+  if (input?.gcpLocation) payload.gcpLocation = input.gcpLocation
   const res = await postJson<{ login?: AccountLoginSessionSnapshot }>(
     '/plugins/agy-acp/accounts/login/start',
     payload,
     request,
   )
-  return { ok: res.ok, login: res.data?.login, status: res.status, error: res.error }
+  return {
+    ok: res.ok,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    login: res.data?.login,
+    status: res.status,
+    error: res.error,
+  }
+}
+
+export async function fetchAccountLoginState(
+  loginId: string,
+  request = fetch,
+): Promise<{
+  ok: boolean
+  httpStatus?: number
+  notFound?: boolean
+  login?: AccountLoginSessionSnapshot
+  status?: StatusSnapshot
+  error?: string
+}> {
+  const cleanId = loginId.trim()
+  if (!cleanId) return { ok: false, notFound: true, error: '缺少登录会话标识' }
+  try {
+    const res = await request(`/plugins/agy-acp/accounts/login/state?loginId=${encodeURIComponent(cleanId)}`)
+    let data: { login?: AccountLoginSessionSnapshot; status?: StatusSnapshot; error?: string } | undefined
+    try {
+      data = (await res.json()) as { login?: AccountLoginSessionSnapshot; status?: StatusSnapshot; error?: string }
+    } catch {
+      // ignore non-JSON body
+    }
+    return {
+      ok: res.ok,
+      httpStatus: res.status,
+      ...(res.status === 404 ? { notFound: true } : {}),
+      ...(data?.login ? { login: data.login } : {}),
+      ...(isValidSnapshot(data?.status) ? { status: data.status } : {}),
+      ...(typeof data?.error === 'string' && data.error.trim() ? { error: data.error.trim() } : {}),
+    }
+  } catch {
+    return { ok: false, error: '未能连接到插件，请重试' }
+  }
 }
 
 export async function submitAccountLoginCode(
   loginId: string,
   code: string,
   request = fetch,
-): Promise<{ ok: boolean; login?: AccountLoginSessionSnapshot; status?: StatusSnapshot; error?: string }> {
+): Promise<{
+  ok: boolean
+  httpStatus?: number
+  login?: AccountLoginSessionSnapshot
+  status?: StatusSnapshot
+  error?: string
+}> {
   const res = await postJson<{ login?: AccountLoginSessionSnapshot }>(
-    '/plugins/agy-acp/accounts/login/submit',
+    '/plugins/agy-acp/accounts/login/code',
     { loginId, code },
     request,
   )
-  return { ok: res.ok, login: res.data?.login, status: res.status, error: res.error }
+  return {
+    ok: res.ok,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    login: res.data?.login,
+    status: res.status,
+    error: res.error,
+  }
+}
+
+export type AccountLoginStepInput =
+  | { loginId: string; stepVersion: number; action: 'select_subscription'; subscriptionId: string }
+  | { loginId: string; stepVersion: number; action: 'manual_project'; gcpProjectId?: string; gcpLocation?: GcpLocationOption }
+  | { loginId: string; stepVersion: number; action: 'confirm_self_assign'; confirm: boolean }
+
+export async function submitAccountLoginStep(
+  input: AccountLoginStepInput,
+  request = fetch,
+): Promise<{
+  ok: boolean
+  httpStatus?: number
+  login?: AccountLoginSessionSnapshot
+  status?: StatusSnapshot
+  error?: string
+}> {
+  const payload: Record<string, unknown> = {
+    loginId: input.loginId,
+    stepVersion: input.stepVersion,
+    action: input.action,
+  }
+  if (input.action === 'select_subscription') {
+    payload.subscriptionId = input.subscriptionId
+  } else if (input.action === 'manual_project') {
+    if (input.gcpProjectId?.trim()) payload.gcpProjectId = input.gcpProjectId.trim()
+    if (input.gcpLocation) payload.gcpLocation = input.gcpLocation
+  } else if (input.action === 'confirm_self_assign') {
+    payload.confirm = input.confirm
+  }
+  const res = await postJson<{ login?: AccountLoginSessionSnapshot }>(
+    '/plugins/agy-acp/accounts/login/step',
+    payload,
+    request,
+  )
+  return {
+    ok: res.ok,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    login: res.data?.login,
+    status: res.status,
+    error: res.error,
+  }
+}
+
+export interface PrepareManualEnterpriseLoginInput {
+  accountId?: string
+  label?: string
+  proxyUrl?: string
+  gcpProjectId?: string
+  gcpLocation?: GcpLocationOption
+}
+
+export async function prepareManualEnterpriseLogin(
+  input?: PrepareManualEnterpriseLoginInput,
+  request = fetch,
+): Promise<{
+  ok: boolean
+  httpStatus?: number
+  accountId?: string
+  manualCommand?: string
+  status?: StatusSnapshot
+  error?: string
+}> {
+  const payload: Record<string, unknown> = {}
+  if (input?.accountId?.trim()) payload.accountId = input.accountId.trim()
+  if (input?.label?.trim()) payload.label = input.label.trim()
+  if (input?.proxyUrl?.trim()) payload.proxyUrl = input.proxyUrl.trim()
+  if (input?.gcpProjectId?.trim()) payload.gcpProjectId = input.gcpProjectId.trim()
+  if (input?.gcpLocation) payload.gcpLocation = input.gcpLocation
+  const res = await postJson<{ accountId?: string; manualCommand?: string }>(
+    '/plugins/agy-acp/accounts/manual-login/prepare',
+    payload,
+    request,
+  )
+  return {
+    ok: res.ok,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    accountId: typeof res.data?.accountId === 'string' ? res.data.accountId : undefined,
+    manualCommand: typeof res.data?.manualCommand === 'string' ? res.data.manualCommand : undefined,
+    status: res.status,
+    error: res.error,
+  }
+}
+
+export async function refreshAccountAuth(
+  accountId: string,
+  request = fetch,
+): Promise<{ ok: boolean; httpStatus?: number; status?: StatusSnapshot; error?: string }> {
+  const res = await postJson('/plugins/agy-acp/accounts/refresh-auth', { accountId }, request)
+  return {
+    ok: res.ok,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    status: res.status,
+    error: res.error,
+  }
 }
 
 export async function cancelAccountLogin(
   loginId?: string,
   request = fetch,
-): Promise<{ ok: boolean; status?: StatusSnapshot; error?: string }> {
+): Promise<{ ok: boolean; httpStatus?: number; status?: StatusSnapshot; error?: string }> {
   const res = await postJson('/plugins/agy-acp/accounts/login/cancel', loginId ? { loginId } : {}, request)
-  return { ok: res.ok, status: res.status, error: res.error }
+  return {
+    ok: res.ok,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    status: res.status,
+    error: res.error,
+  }
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

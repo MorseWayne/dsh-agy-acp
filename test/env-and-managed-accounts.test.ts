@@ -665,8 +665,9 @@ test('EnvSetupBanner and AccountsPanel SSR render one-click install CTA and in-p
       applyStatus: noop,
     }),
   )
-  assert.match(accountsHtml, /\+ 添加账号/)
-  assert.match(accountsHtml, /添加新账号 · Google OAuth 登录/)
+  assert.match(accountsHtml, /\+ 添加个人号/)
+  assert.match(accountsHtml, /\+ 添加企业号（GCP 项目）/)
+  assert.match(accountsHtml, /个人 Google 账号登录 · 添加新账号/)
   assert.match(accountsHtml, /为此账号指定专属代理/)
   assert.match(accountsHtml, /控制台托管/)
   assert.match(accountsHtml, /待登录/)

@@ -321,10 +321,11 @@ test('strict account discovery and sessions leave the public model menu unchange
   assert.equal(session.currentEffort, 'low')
   await assertPublicMenuIsA()
 
-  // Once B is selected for ordinary discovery, its identical catalog can replace A's menu.
+  // Switching the selected account withdraws A's menu before the first live B probe.
   pool.switchActiveAccount('b')
+  assert.deepEqual(statusIds(), [])
   await pool.forceRefreshModels()
   assert.deepEqual(await menuIds(), modelsB)
   assert.deepEqual(statusIds(), modelsB)
-  assert.deepEqual(menuUpdates, [modelsA, modelsB])
+  assert.deepEqual(menuUpdates, [modelsA, [], modelsB])
 })

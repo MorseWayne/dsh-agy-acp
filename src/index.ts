@@ -1,3 +1,5 @@
+import { watch } from 'node:fs'
+import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -35,7 +37,7 @@ import { buildAccountEnv, MultiAccountPool } from './runtime/account-pool.ts'
 import {
   AccountStore,
   detectAccountIdentityFromHome,
-  inspectAccountAuthStatus,
+  inspectAccountAuthStatus, hasLocalOAuthTokenFile,
   MANAGED_ACCOUNT_SSH_SENTINEL,
 } from './runtime/account-store.ts'
 import { resolveAgyBin } from './runtime/bin.ts'
@@ -294,11 +296,12 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       if (accountId === DEFAULT_ACCOUNT_ID) {
         markDefaultAuth('verified')
       }
-      pool.retireSessionsForAccount(accountId)
       pool.clearAccountCooldown(accountId)
-      pool.invalidateCatalog()
+      if (multiAccountPool.getProfile(accountId)?.authMethod !== 'oauth-business') {
+        pool.evictSessionsForAccount(accountId)
+        void pool.refreshModels().catch(() => {})
+      }
       pool.notifyStatusChange()
-      void pool.refreshModels().catch(() => {})
     },
     log,
   })
@@ -349,7 +352,8 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     getMcpBridgeSnapshot: collectMcpBridgeSnapshot,
     getMcpToolCatalog: collectMcpToolCatalog,
     getEnvironmentSnapshot: collectEnvironmentSnapshot,
-    getActiveLoginSnapshot: () => loginManager.getActiveSnapshot(),
+    getActiveLoginSnapshot: () => loginManager.getPublicSnapshot(),
+    onAccountVerification: (id,status) => { accountStore.setAuthVerification(id,status); syncManagedAccounts() },
     listReviewProviders,
     hasPersistedConfig: () => configStore.hasPersistedOverrides,
     onConfigPatch: patch => {
@@ -660,7 +664,22 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
         accountStore.removeAccount(cleanId, opts)
         syncManagedAccounts()
       },
-      startAccountLogin: async ({ accountId, proxyUrl }) => {
+      getPrivateLogin: id => loginManager.getPrivateSnapshot(id),
+      submitLoginStep: (id,step) => loginManager.submitStep(id,step),
+      prepareManualLogin: input => {
+        if (input.authMethod === 'oauth-personal') throw new AccountLoginError('终端兜底仅用于企业账号')
+        const result = accountStore.prepareManualEnterpriseLogin({...input, reservedHostIds:hostAccountIds, bin:resolveAgyBin(cfg.agyBin) ?? 'agy'})
+        syncManagedAccounts(); return result
+      },
+      refreshAuth: async id => {
+        if (hostAccountIds.has(id)) throw new AccountLoginError('仅可接管托管账号')
+        const rec = accountStore.syncManagedAccountAuthFromDisk(id)
+        syncManagedAccounts()
+        if (rec.authStatus === 'logged_in') await pool.verifyAccountAuthAndRefreshCatalog(id)
+        else pool.evictSessionsForAccount(id)
+        pool.notifyStatusChange()
+      },
+      startAccountLogin: async ({ accountId, proxyUrl, authMethod:method, label, gcpProjectId, gcpLocation }) => {
         const bin = resolveAgyBin(cfg.agyBin)
         if (!bin) {
           throw new AccountLoginError('未检测到 agy 可执行文件，请先在上方点击「一键安装 agy」', 409)
@@ -668,8 +687,12 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
         const cwd = cfg.workspaceRoot || process.cwd()
 
         // Direct one-click OAuth onboarding: no pre-filled account name/ID required.
-        if (!accountId) {
-          const proxyChecked = validateProxyUrl(proxyUrl)
+        const profile = accountId ? multiAccountPool.getProfile(accountId) : undefined
+        const authMethod = method ?? profile?.authMethod ?? 'oauth-personal'
+        if (accountId && !profile) throw new AccountLoginError('未找到该账号',404)
+        if (profile && profile.source !== 'managed' && authMethod === 'oauth-business') throw new AccountLoginError('企业账号必须使用独立托管 HOME',400)
+        if (!accountId || profile?.source === 'managed') {
+          const proxyChecked = validateProxyUrl(proxyUrl ?? profile?.proxyUrl)
           if (!proxyChecked.ok) {
             throw new AccountLoginError(proxyChecked.error, 400)
           }
@@ -691,27 +714,37 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
             ...(cleanProxy ? { proxyUrl: cleanProxy } : {}),
           })
           return await loginManager.startLogin({
-            accountId: `pending-${pendingId}`,
-            accountLabel: '新 Google 账号',
-            isNewAccount: true,
+            accountId: accountId ?? `pending-${pendingId}`,
+            accountLabel: label ?? profile?.label ?? '新 Google 账号',
+            isNewAccount: !accountId,
+            authMethod, gcpProjectId, gcpLocation,
+            watchEnterpriseReady: notify => {
+              try {
+                const watcher = watch(join(pendingHome,'.gemini','antigravity-cli'), {persistent:false}, (_event,name) => { if (!name || name === 'antigravity-oauth-token') notify() })
+                watcher.on('error', () => watcher.close()); return () => watcher.close()
+              } catch { return () => {} }
+            },
+            isEnterpriseReady: () => hasLocalOAuthTokenFile(pendingHome,'oauth-business'),
             proxyDisplay: maskProxyUrlForDisplay(cleanProxy),
             bin,
             env,
             cwd,
-            onBeforeSuccess: async ({ outputLog }) => {
-              const identity = await detectAccountIdentityFromHome(pendingHome, {
+            onBeforeSuccess: async ({ outputLog, gcpProjectId: chosenProject, gcpLocation: chosenLocation }) => {
+              const identity = authMethod === 'oauth-business' ? {} : await detectAccountIdentityFromHome(pendingHome, {
                 env,
                 outputText: outputLog,
               })
               const created = accountStore.commitPendingAccount({
                 pendingId,
+                targetAccountId:accountId, authMethod, label, gcpProjectId: chosenProject ?? gcpProjectId, gcpLocation: chosenLocation ?? gcpLocation,
                 email: identity.email,
                 name: identity.name,
                 proxyUrl: cleanProxy,
                 reservedHostIds: hostAccountIds,
               })
               syncManagedAccounts()
-              pool.switchActiveAccount(created.id)
+              if (!accountId) pool.switchActiveAccount(created.id)
+              if (authMethod === 'oauth-business') await pool.verifyAccountAuthAndRefreshCatalog(created.id)
               return { accountId: created.id, accountLabel: created.label }
             },
             onCleanup: () => {
@@ -720,12 +753,8 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
           })
         }
 
-        const profile = multiAccountPool.getProfile(accountId)
         if (!profile) {
           throw new AccountLoginError('未找到该账号，请刷新页面后重试', 404)
-        }
-        if (profile.source === 'managed') {
-          accountStore.ensureManagedAccountHome(profile.id)
         }
         const env = multiAccountPool.getAccountEnv(profile.id)
         return await loginManager.startLogin({

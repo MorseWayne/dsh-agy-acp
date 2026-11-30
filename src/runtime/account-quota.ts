@@ -4,9 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
-import type { AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../common/types.ts'
+import type { AccountAuthMethod, AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../common/types.ts'
 import { fetchViaEnvProxy } from './egress-guard.ts'
 import { createPrivateProcessTemp } from './session-cleanup.ts'
+
+export const BUSINESS_QUOTA_UNAVAILABLE = '企业号不适用个人配额直查'
 
 export class AccountQuotaError extends Error {
   constructor(message: string, readonly status = 502) { super(message) }
@@ -220,6 +222,7 @@ function readAccountAccessToken(accountHome: string, env: NodeJS.ProcessEnv): { 
       parsed = JSON.parse(buf.toString('utf8'))
     } finally { buf.fill(0) }
     if (!object(parsed)) return null
+    if (parsed.auth_method === 'gcp') throw new AccountQuotaError(BUSINESS_QUOTA_UNAVAILABLE,409)
     const token = parsed.token === undefined ? parsed : parsed.token
     if (!object(token)) return null
     const bearer = token.access_token
@@ -227,7 +230,7 @@ function readAccountAccessToken(accountHome: string, env: NodeJS.ProcessEnv): { 
       ? Date.parse(token.expiry) : NaN
     if (typeof bearer !== 'string' || !/^[A-Za-z0-9._~+/-]{1,8192}=*$/.test(bearer) || !(expiry > Date.now() + 60_000)) return null
     return { bearer, expiry }
-  } catch { return null } finally { if (fd !== undefined) closeSync(fd) }
+  } catch (err) { if (err instanceof AccountQuotaError) throw err; return null } finally { if (fd !== undefined) closeSync(fd) }
 }
 
 function buildDirectUserAgent(): string {
@@ -242,9 +245,10 @@ function buildDirectUserAgent(): string {
 export async function readDirectAccountQuota(
   env: NodeJS.ProcessEnv | undefined,
   signal: AbortSignal,
-  opts?: { accountHome?: string; fetcher?: typeof fetchViaEnvProxy },
+  opts?: { authMethod?: AccountAuthMethod; accountHome?: string; fetcher?: typeof fetchViaEnvProxy },
 ): Promise<AccountQuotaGroup[] | null> {
   signal.throwIfAborted()
+  if (opts?.authMethod === 'oauth-business') throw new AccountQuotaError(BUSINESS_QUOTA_UNAVAILABLE,409)
   if (!opts?.accountHome || !env) return null
   const token = readAccountAccessToken(opts.accountHome, env)
   if (!token) return null

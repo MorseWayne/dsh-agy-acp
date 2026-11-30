@@ -25,14 +25,15 @@ import {
   slugifyEmailToAccountId,
   validateManagedAccountCreateInput,
   validateManagedAccountUpdateInput,
-  validateProxyUrl,
+  validateProxyUrl, validateGcpProjectId, validateGcpLocation,
 } from '../common/account-validation.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
-import type { AccountAuthStatus, AccountProfileConfig, ManagedAccountRecord } from '../common/types.ts'
+import type { AccountAuthMethod, AccountAuthMetadata, AccountVerificationStatus, AccountAuthStatus, AccountProfileConfig, ManagedAccountRecord } from '../common/types.ts'
 import {
   AGY_CLI_STORE, InvalidInstallationIdError, assertIndependentAccountHome, ensureInstallationId, readInstallationId,
   withManagedDirectory, withPreservedInstallationId,
 } from './account-installation-id.ts'
+import { replaceAuthLeaves, type AuthLeaf } from './account-auth-transaction.ts'
 import { fetchViaEnvProxy } from './egress-guard.ts'
 
 const MAX_ACCOUNTS_FILE_BYTES = 128 * 1024
@@ -88,18 +89,46 @@ export function resolveManagedAccountsRootDir(explicitRoot?: string, storeFilePa
  * Inspects whether a given account HOME has a valid local OAuth token file written by `agy`.
  * Never returns or logs token material — only reports boolean login readiness.
  */
-export function hasLocalOAuthTokenFile(accountHome: string): boolean {
-  for (const { token } of localOAuthFiles(accountHome)) {
-    if ([token.access_token, token.refresh_token].some(v => typeof v === 'string' && v.trim())) return true
+export function hasLocalOAuthTokenFile(accountHome: string, expected?: AccountAuthMethod): boolean {
+  return readAccountAuthFromHome(accountHome, expected).authStatus === 'logged_in'
+}
+
+function metadata(record: Record<string, unknown>): AccountAuthMetadata {
+  const project = validateGcpProjectId(record.gcpProjectId), location = validateGcpLocation(record.gcpLocation)
+  return { authMethod: record.authMethod === 'oauth-personal' || record.authMethod === 'oauth-business' ? record.authMethod : undefined,
+    gcpProjectId: project.ok ? project.value : undefined, gcpLocation: location.ok ? location.value : undefined,
+    userTier: cleanIdentityField(record.userTier), tierDisplayName: cleanIdentityField(record.tierDisplayName),
+    authVerification: record.authVerification === 'verified' || record.authVerification === 'local_only' || record.authVerification === 'unverified' ? record.authVerification : undefined }
+}
+
+export function readAccountAuthFromHome(home: string, expected?: AccountAuthMethod): AccountAuthMetadata & { email?: string; authStatus: AccountAuthStatus } {
+  const candidate = firstValidCredential(home, expected)
+  if (!candidate) return {authMethod:expected, authStatus:'not_logged_in'}
+  return candidate.metadata
+}
+
+function firstValidCredential(home:string, expected?:AccountAuthMethod) {
+  for (const {root, token, store} of localOAuthFiles(home)) {
+    const business = root.auth_method === 'gcp'
+    if (!business && root.auth_method !== undefined && root.auth_method !== 'consumer') continue
+    const authMethod = business ? 'oauth-business' : 'oauth-personal'
+    if ((expected && expected !== authMethod) || !hasTokenMaterial({token})) continue
+    const settings = business ? readLocalOAuthFileAt(home, ['.gemini', AGY_CLI_STORE, 'settings.json'])?.root : undefined
+    const gcp = settings?.gcp as Record<string,unknown> | undefined
+    const project = validateGcpProjectId(root.project_id), userTier = cleanIdentityField(root.user_tier)
+    if (business && !project.ok && !userTier) continue
+    return {root, store, metadata:{ ...metadata({authMethod, gcpProjectId: business ? root.project_id || gcp?.project : undefined, gcpLocation:business ? root.region || gcp?.location : undefined,
+      userTier, tierDisplayName:root.tier_display_name}), email:cleanEmail(root.id_token_email) ?? cleanEmail(root.email) ?? cleanEmail(token.email),
+      authStatus:'logged_in' as const }}
   }
-  return false
+  return undefined
 }
 
 function* localOAuthFiles(accountHome: string) {
   if (!accountHome || !path.isAbsolute(accountHome)) return
-  for (const store of ['antigravity-acp', 'antigravity-cli']) {
+  for (const store of ['antigravity-cli', 'antigravity-acp']) {
     const parsed = readLocalOAuthFile(accountHome, store)
-    if (parsed) yield parsed
+    if (parsed) yield {...parsed,store}
   }
 }
 
@@ -108,10 +137,10 @@ function readLocalOAuthFileAt(baseDir: string, relativeParts: readonly string[])
   const tokenFile = path.join(baseDir, ...relativeParts)
   let fd: number | undefined
   try {
+    if (realpathSync(baseDir) !== path.resolve(baseDir) || realpathSync(tokenFile) !== tokenFile) return null
     const info = lstatSync(tokenFile)
     if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size <= 0 || info.size > 64 * 1024) return null
     if (process.getuid && info.uid !== process.getuid()) return null
-    if (realpathSync(tokenFile) !== path.join(realpathSync(baseDir), ...relativeParts)) return null
     fd = openSync(tokenFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const opened = fstatSync(fd)
     if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size || opened.uid !== info.uid) return null
@@ -174,7 +203,7 @@ export function inspectAccountAuthStatus(
   opts?: { defaultConnected?: boolean; defaultAuthFailed?: boolean; env?: NodeJS.ProcessEnv },
 ): AccountAuthStatus {
   if (profile.homeDir) {
-    return hasLocalOAuthTokenFile(profile.homeDir) ? 'logged_in' : 'not_logged_in'
+    return hasLocalOAuthTokenFile(profile.homeDir, profile.authMethod) ? 'logged_in' : 'not_logged_in'
   }
   if (hasAmbientLocalOAuthTokenFile(opts?.env)) return 'logged_in'
   if (opts?.defaultAuthFailed) return 'not_logged_in'
@@ -245,7 +274,7 @@ export async function detectAccountIdentityFromHome(
   let accessToken: string | undefined
 
   for (const { root, token } of localOAuthFiles(accountHome)) {
-    email = cleanEmail(root.email) ?? cleanEmail(token.email)
+    email = cleanEmail(root.id_token_email) ?? cleanEmail(root.email) ?? cleanEmail(token.email)
     name = cleanIdentityField(root.name) ?? cleanIdentityField(token.name)
     if (!email) {
       const claims = decodeJwtPayload(token.id_token ?? root.id_token)
@@ -380,7 +409,7 @@ export class AccountStore {
         const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : createdAt
         seen.add(id)
         const email = cleanEmail(rec.email) ?? cleanEmail(rec.label)
-        valid.push({ id, label, enabled, ...(email ? { email } : {}), ...(proxyUrl ? { proxyUrl } : {}), createdAt, updatedAt })
+        valid.push({ ...metadata(rec), ...(rec.authStatus === 'logged_in' || rec.authStatus === 'not_logged_in' ? {authStatus:rec.authStatus} : {}), id, label, enabled, ...(email ? { email } : {}), ...(proxyUrl ? { proxyUrl } : {}), createdAt, updatedAt })
         if (valid.length >= MAX_MANAGED_ACCOUNTS) break
       }
       this.accounts = valid
@@ -554,7 +583,8 @@ export class AccountStore {
       const realRoot = realpathSync(this.accountsRootDir)
       const cutoff = Date.now() - STALE_PENDING_MS
       for (const entry of readdirSync(realRoot)) {
-        if (!entry.startsWith(PENDING_DIR_PREFIX)) continue
+        // Manual login belongs to a user-owned terminal; it may outlive a plugin restart.
+        if (!entry.startsWith(PENDING_DIR_PREFIX) || entry.startsWith(`${PENDING_DIR_PREFIX}manual-`)) continue
         const full = path.join(realRoot, entry)
         try {
           const info = lstatSync(full)
@@ -575,6 +605,11 @@ export class AccountStore {
    * Automatically derives label & unique ID from the detected Google email/name (or sequential fallback).
    */
   commitPendingAccount(opts: {
+    targetAccountId?: string
+    authMethod?: AccountAuthMethod
+    gcpProjectId?: string
+    gcpLocation?: string
+    label?: string
     pendingId: string
     email?: string
     name?: string
@@ -588,8 +623,18 @@ export class AccountStore {
       throw new AccountStoreError(proxyChecked.error, 400)
     }
 
-    const email = cleanEmail(opts.email)
-    const existing = email ? this.accounts.find(a => (a.email ?? a.label).toLowerCase() === email.toLowerCase()) : undefined
+    assertIndependentAccountHome(pendingHome)
+    const credential = firstValidCredential(pendingHome, opts.authMethod)
+    const local: ReturnType<typeof readAccountAuthFromHome> = credential?.metadata ?? {authMethod:opts.authMethod,authStatus:'not_logged_in'}
+    if (local.authMethod === 'oauth-business') {
+      local.gcpProjectId ??= opts.gcpProjectId
+      local.gcpLocation ??= opts.gcpLocation ?? 'global'
+    }
+    if ((opts.authMethod || opts.targetAccountId) && local.authStatus !== 'logged_in') throw new AccountStoreError('未找到对应登录方式的完整隔离凭据，原账号未更改',409)
+    const email = local.email ?? cleanEmail(opts.email)
+    const authMethod = local.authMethod ?? opts.authMethod ?? 'oauth-personal'
+    const existing = opts.targetAccountId ? this.accounts.find(a => a.id === opts.targetAccountId) : email ? this.accounts.find(a => (a.email ?? a.label).toLowerCase() === email.toLowerCase() && (a.authMethod ?? 'oauth-personal') === authMethod && a.gcpProjectId === local.gcpProjectId) : undefined
+    if (opts.targetAccountId && !existing) throw new AccountStoreError('目标账号不存在',404)
     if (existing && opts.reservedHostIds?.has(existing.id)) throw new AccountStoreError('账号 ID 与宿主配置冲突', 409)
     if (!existing && this.accounts.length >= MAX_MANAGED_ACCOUNTS) {
       throw new AccountStoreError(`最多支持托管 ${MAX_MANAGED_ACCOUNTS} 个账号`, 400)
@@ -627,19 +672,34 @@ export class AccountStore {
     const targetCliStore = path.join(targetHome, '.gemini', AGY_CLI_STORE)
     // The OAuth child has exited. Recheck both trees rather than trusting paths checked before login.
     assertIndependentAccountHome(pendingHome)
+    if (authMethod === 'oauth-business' && !existing) this.writeBusinessSettings(pendingHome, local)
     const previousId = withManagedDirectory(this.accountsRootDir, targetCliStore, false, readInstallationId)
     const now = Date.now()
     const proxyUrl = opts.proxyUrl === undefined ? existing?.proxyUrl : proxyChecked.value
     const record: ManagedAccountRecord = {
       id,
-      label: existing?.label ?? label,
+      ...local, authMethod, authVerification:local.authStatus === 'logged_in' ? 'local_only' : 'unverified',
+      label: cleanIdentityField(opts.label) ?? existing?.label ?? label,
       ...(email ? { email } : {}),
-      enabled: true,
+      enabled: existing?.enabled ?? true,
       ...(proxyUrl ? { proxyUrl } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     }
     const nextList = existing ? this.accounts.map(a => a === existing ? record : a) : [...this.accounts, record]
+    if (existing && credential) {
+      const leaves: AuthLeaf[] = []
+      const canonicalStore = authMethod === 'oauth-business' ? AGY_CLI_STORE : credential.store
+      for (const name of [AGY_CLI_STORE, 'antigravity-acp']) {
+        const dir = path.join(targetHome,'.gemini',name)
+        leaves.push({dir, name:'antigravity-oauth-token', json:name === canonicalStore ? credential.root : undefined},
+          {dir:path.join(dir,'cache'), name:'acp-auth-state.json', json:name === canonicalStore ? {methodId:authMethod} : undefined})
+      }
+      leaves.push({dir:targetCliStore,name:'settings.json',json:this.mergedAuthSettings(targetHome,local,authMethod,pendingHome)})
+      replaceAuthLeaves(this.accountsRootDir,leaves,() => this.persist(nextList,this.defaultAccountEnabled,opts.targetAccountId ? this.preferredAccountId : id))
+      this.cleanupPendingAccountHome(opts.pendingId)
+      return {...record}
+    }
     const committed = withManagedDirectory(this.accountsRootDir, pendingCliStore, false, store =>
       withManagedDirectory(this.accountsRootDir, this.accountsRootDir, false, root => {
         const source = path.join(root, path.basename(pendingHome))
@@ -670,6 +730,74 @@ export class AccountStore {
     )
     if (!committed) throw new AccountStoreError('临时账号目录不安全或不存在', 409)
     return committed
+  }
+
+  private mergedAuthSettings(home:string, meta:AccountAuthMetadata, method:AccountAuthMethod, stagedHome?:string) {
+    const parts = ['.gemini', AGY_CLI_STORE, 'settings.json']
+    const parsed = readLocalOAuthFileAt(home,parts)
+    if (!parsed && lstatSync(path.join(home,...parts), {throwIfNoEntry:false})) throw new AccountStoreError('隔离设置文件不安全或无效',409)
+    // Existing settings own every non-auth field. A brand-new manual target (no
+    // settings yet) may adopt the settings its native terminal just initialized.
+    const settings = parsed?.root ?? (stagedHome ? readLocalOAuthFileAt(stagedHome,parts)?.root : undefined) ?? {}
+    const obj = (v:unknown) => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string,unknown> : {}
+    settings.auth = {...obj(settings.auth),type:method}
+    if (method === 'oauth-business') settings.gcp = {...obj(settings.gcp),project:meta.gcpProjectId,location:meta.gcpLocation ?? 'global'}
+    else if (settings.gcp) { const gcp = {...obj(settings.gcp)}; delete gcp.project; delete gcp.location; settings.gcp = gcp }
+    return settings
+  }
+
+  private writeBusinessSettings(home: string, meta: AccountAuthMetadata): void {
+    const settings = this.mergedAuthSettings(home,meta,'oauth-business')
+    const write = (dir:string, name:string, value:unknown) => withManagedDirectory(this.accountsRootDir,dir,true,anchor => {
+      const tmp = path.join(anchor, `.settings-${randomUUID()}`)
+      writeFileSync(tmp,JSON.stringify(value)+'\n',{flag:'wx',mode:0o600}); renameSync(tmp,path.join(anchor,name))
+    })
+    const store = path.join(home,'.gemini',AGY_CLI_STORE)
+    write(store,'settings.json',settings); write(path.join(store,'cache'),'acp-auth-state.json',{methodId:'oauth-business'})
+  }
+
+  setAuthVerification(id: string, authVerification: AccountVerificationStatus): void {
+    const a = this.listManaged().find(a => a.id === id)
+    if (a && a.authVerification !== authVerification) this.persist(this.accounts.map(a => a.id === id ? {...a,authVerification} : a),this.defaultAccountEnabled)
+  }
+
+  prepareManualEnterpriseLogin(opts: { accountId?: string; label?: string; proxyUrl?: string; gcpProjectId?: string; gcpLocation?: string; bin?: string; reservedHostIds?: ReadonlySet<string> }): {accountId:string; manualCommand:string} {
+    const proxy = validateProxyUrl(opts.proxyUrl)
+    if (!proxy.ok || (opts.gcpProjectId !== undefined && !validateGcpProjectId(opts.gcpProjectId).ok) || (opts.gcpLocation !== undefined && !validateGcpLocation(opts.gcpLocation).ok)) throw new AccountStoreError('项目、区域或代理地址无效')
+    const account = opts.accountId ? this.listManaged().find(a => a.id === opts.accountId) : this.addAccount({label:opts.label ?? 'Google 企业账号', proxyUrl:opts.proxyUrl},opts.reservedHostIds)
+    if (!account || opts.reservedHostIds?.has(account.id)) throw new AccountStoreError('必须指定独立托管账号',404)
+    const home = this.preparePendingAccountHome(`manual-${account.id}`)
+    if (!opts.accountId) {
+      this.persist(this.accounts.map(a => a.id === account.id ? {...a,authMethod:'oauth-business',authStatus:'not_logged_in',authVerification:'unverified'} : a),this.defaultAccountEnabled)
+    }
+    // Optional routing hints are isolated settings, never proof of auth or entitlement.
+    // Do not seed auth.type before OAuth: agy must show its native sign-in wizard.
+    if (opts.gcpProjectId || opts.gcpLocation) {
+      withManagedDirectory(this.accountsRootDir,path.join(home,'.gemini',AGY_CLI_STORE),false,dir => {
+        const settings = path.join(dir,'settings.json')
+        if (!lstatSync(settings,{throwIfNoEntry:false})) writeFileSync(settings,JSON.stringify({gcp:{project:opts.gcpProjectId,location:opts.gcpLocation}}),{flag:'wx',mode:0o600})
+      })
+    }
+    const quote = (v:string) => "'" + v.replaceAll("'", "'\\''") + "'"
+    const proxyUrl = proxy.value || account.proxyUrl
+    const proxyAddress = proxyUrl ? new URL(proxyUrl) : null
+    const safeProxy = proxyAddress && !proxyAddress.username && !proxyAddress.password && !proxyAddress.search && !proxyAddress.hash && ['', '/'].includes(proxyAddress.pathname) ? proxyUrl : undefined
+    const proxyArgs = !proxyUrl ? [] : ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY'].map(key => `${key}=${safeProxy ? quote(safeProxy) : '"${AGY_MANUAL_PROXY:?请先在终端安全设置 AGY_MANUAL_PROXY}"'}`)
+    const cmd = ['env -i', 'PATH="$PATH"', 'TERM="${TERM:-xterm}"', `HOME=${quote(home)}`, `XDG_CONFIG_HOME=${quote(path.join(home,'.config'))}`, `SSH_CONNECTION=${quote(MANAGED_ACCOUNT_SSH_SENTINEL)}`, 'AGY_ACP_FORCE_FILE_STORAGE=1', 'AGY_CLI_DISABLE_AUTO_UPDATE=1','BROWSER=none', ...proxyArgs, quote(opts.bin ?? 'agy')].join(' ')
+    return {accountId:account.id, manualCommand:cmd}
+  }
+
+  syncManagedAccountAuthFromDisk(id: string): ManagedAccountRecord {
+    const existing = this.listManaged().find(a => a.id === id)
+    if (!existing) throw new AccountStoreError('未找到托管账号',404)
+    const pendingId = `manual-${id}`, pending = this.resolvePendingAccountHome(pendingId)
+    if (lstatSync(pending,{throwIfNoEntry:false})) return this.commitPendingAccount({pendingId, targetAccountId:id, authMethod:'oauth-business'})
+    const home = this.ensureManagedAccountHome(id)
+    const auth = readAccountAuthFromHome(home)
+    if (auth.authMethod === 'oauth-business' && auth.authStatus === 'logged_in') this.writeBusinessSettings(home,auth)
+    const updated: ManagedAccountRecord = {...existing, email:undefined, gcpProjectId:undefined, gcpLocation:undefined, userTier:undefined, tierDisplayName:undefined, ...auth,
+      authMethod:auth.authMethod ?? existing.authMethod, authVerification: auth.authStatus === 'logged_in' ? 'local_only' : 'unverified', updatedAt:Date.now()}
+    this.persist(this.accounts.map(a => a.id === id ? updated : a),this.defaultAccountEnabled); return updated
   }
 
   addAccount(
@@ -779,6 +907,7 @@ export class AccountStore {
     const nextList = this.accounts.filter((a) => a.id !== clean)
     this.persist(nextList, this.defaultAccountEnabled, clean === this.preferredAccountId ? null : this.preferredAccountId)
 
+    this.cleanupPendingAccountHome(`manual-${clean}`)
     if (opts?.purgeData) {
       try {
         const target = this.resolveManagedAccountHome(clean)
@@ -805,7 +934,7 @@ export class AccountStore {
       env.ALL_PROXY = rec.proxyUrl
     }
     return {
-      id: rec.id,
+      ...metadata({...rec}), id: rec.id,
       label: rec.label,
       ...(rec.email ? { email: rec.email } : {}),
       enabled: rec.enabled,

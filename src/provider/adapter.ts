@@ -472,9 +472,11 @@ export class AcpAdapter extends LlmAdapter {
 
       // Run `session/prompt` in background so the recording can span multiple DSH tool-mirror loops.
       void client
-        .sessionPrompt({ sessionId: session.acpSessionId, prompt: promptBlocks }, cfg.requestTimeoutMs)
+        .sessionPrompt({ sessionId: session.acpSessionId, prompt: promptBlocks }, cfg.requestTimeoutMs, rec.diagnostics)
         .then((res) => {
           const cancelled = signal?.aborted || rec.isCancelled || res.stopReason === 'cancelled' || res.stopReason === 'aborted'
+          rec.diagnostics.summary(this.deps.log, { sessionKey, ...usageMeta, mode: policy.mode, preset: policy.preset, approval: policy.approval },
+            res.stopReason, cancelled)
           const hiddenFailure = cancelled
             ? undefined
             : (outcomeWatcher.check(res) ??

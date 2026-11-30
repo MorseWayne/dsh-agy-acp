@@ -100,6 +100,33 @@ async function dispatchRoute(
   return { statusCode, headers: resHeaders, payload }
 }
 
+test('private wizard HTTP responses are not cached; invalid input cannot start OAuth or advance a step', async t => {
+  const routes = new Map<string, ExactRouteSpec['handler']>()
+  const {pool} = createFakePool()
+  const snapshot = {loginId:'fixture-private',accountId:'work',accountLabel:'Work',authMethod:'oauth-business',state:'awaiting_code',authUrl:'https://accounts.google.com/example',startedAt:0,expiresAt:9000,message:'',stepVersion:1} as const
+  const calls:string[] = []
+  t.after(registerAcpRoutes({register:s => { routes.set(s.path,s.handler) }},pool,{
+    startAccountLogin:async input => { assert.equal(input.gcpProjectId,'project-123'); calls.push('start'); return snapshot },
+    getPrivateLogin:id => id === snapshot.loginId ? snapshot : null,
+    submitAccountLoginCode:async (id,code) => { assert.equal(id,snapshot.loginId); assert.equal(code,'fixture-code'); calls.push('code'); return snapshot },
+    submitLoginStep:async (id,body) => { assert.equal(id,snapshot.loginId); assert.equal(body.stepVersion,3); calls.push('step'); return {...snapshot,state:'awaiting_project'} },
+    prepareManualLogin:() => ({accountId:'work',manualCommand:'example'}), refreshAuth:async id => { calls.push(id) },
+  }))
+  const prefix = '/plugins/agy-acp/accounts/'
+  const post = (path:string,body:object) => dispatchRoute(routes,'POST',prefix+path,{'content-type':'application/json'},JSON.stringify(body))
+  for (const bad of [{authMethod:'gcp'},{gcpLocation:'moon'},{gcpProjectId:'bad'},{label:'wrong\r'}]) assert.equal((await post('login/start',bad)).statusCode,400)
+  assert.equal(JSON.parse((await post('login/start',{authMethod:'oauth-business',gcpProjectId:'project-123'})).payload).login.authUrl,snapshot.authUrl)
+  const priv = await dispatchRoute(routes,'GET',prefix+'login/state?loginId='+snapshot.loginId)
+  assert.equal(priv.headers['cache-control'],'no-store'); assert.equal(JSON.parse(priv.payload).login.authUrl,snapshot.authUrl)
+  assert.equal((await dispatchRoute(routes,'GET',prefix+'login/state?loginId=other')).statusCode,404)
+  for (const path of ['login/code','login/submit']) assert.equal((await post(path,{loginId:snapshot.loginId,code:'fixture-code'})).statusCode,200)
+  assert.equal((await post('login/step',{loginId:snapshot.loginId})).statusCode,400)
+  assert.equal(JSON.parse((await post('login/step',{loginId:snapshot.loginId,stepVersion:3,action:'manual_project'})).payload).login.state,'awaiting_project')
+  assert.equal(JSON.parse((await post('manual-login/prepare',{})).payload).manualCommand,'example')
+  assert.equal((await post('refresh-auth',{accountId:'work'})).statusCode,200)
+  assert.deepEqual(calls,['start','code','code','step','work'])
+})
+
 test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on every GET, SSE, and POST route', async () => {
   const routes = new Map<string, ExactRouteSpec['handler']>()
   const webServer = {
@@ -124,6 +151,8 @@ test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on ev
     ['GET', '/plugins/agy-acp/status'],
     ['GET', '/plugins/agy-acp/review-models?provider=antigravity-acp'],
     ['GET', '/plugins/agy-acp/events'],
+    ['GET', '/plugins/agy-acp/accounts/login/state?loginId=fixture'],
+    ...['login/start','login/submit','login/code','login/step','login/cancel','manual-login/prepare','refresh-auth'].map(suffix => ['POST',`/plugins/agy-acp/accounts/${suffix}`,'{}'] as [string,string,string]),
     ['POST', '/plugins/agy-acp/config', '{"mcpBridge":true}'],
     ['POST', '/plugins/agy-acp/config/reset', '{}'],
     ['POST', '/plugins/agy-acp/models/refresh', '{}'],
