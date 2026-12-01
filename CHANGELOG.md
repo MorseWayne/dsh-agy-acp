@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [1.1.2] - 2026-12-01
+
+### Fixed
+- Automatic rotation now combines models and reasoning levels across eligible accounts instead of showing only the first account’s catalog. Selecting a single account limits the menu to its catalog; a temporary discovery failure no longer hides models reported by other accounts.
+- Chat and auxiliary requests verify the requested model and reasoning level before sending a prompt. Strict account bindings remain isolated, and a model-family cooldown no longer hides unrelated models.
+- Partial model updates no longer recreate a conversation when its selected model and reasoning level have not changed. Reasoning levels learned after switching models are cached for subsequent requests.
+
 ## [1.1.1] - 2026-12-01
 
 ### Fixed
