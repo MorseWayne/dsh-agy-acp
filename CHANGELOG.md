@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [1.1.1] - 2026-12-01
+
+### Fixed
+- Automatic account rotation skips accounts that cannot select the requested model before sending the prompt. Exhausting the available accounts now reports an error instead of silently ending the turn.
+- Rejecting an unsupported model no longer discards the existing conversation during model validation. Strict account bindings are still respected.
+- Auxiliary requests verify the actual model instead of silently using the account default. A transient selection failure does not permanently exclude an account, and outdated model availability can be rechecked when other accounts are unavailable.
+
 ## [1.1.0] - 2026-12-01
 
 ### Fixed
