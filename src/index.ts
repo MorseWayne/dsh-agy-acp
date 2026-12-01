@@ -259,7 +259,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   const hostAccountIds = new Set(baseCfg.accounts.map(a => a.id))
   accountStore.load(hostAccountIds)
   const initialProfiles = accountStore.buildEffectiveProfiles(baseCfg.accounts)
-  let hasEnabledAccount = initialProfiles.some(p => p.enabled !== false)
+  let enabledAccountIds = initialProfiles.filter(p => p.enabled !== false).map(p => p.id)
   let lastEnvCheck: EnvironmentCheckReport | null = null
   const multiAccountPool = new MultiAccountPool({
     accounts: initialProfiles,
@@ -271,14 +271,14 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   })
   const syncManagedAccounts = ({ prewarmIfFirst = false } = {}): void => {
     const profiles = accountStore.buildEffectiveProfiles(baseCfg.accounts)
-    const hadEnabledAccount = hasEnabledAccount
-    hasEnabledAccount = profiles.some(p => p.enabled !== false)
+    const previous = enabledAccountIds
+    enabledAccountIds = profiles.filter(p => p.enabled !== false).map(p => p.id)
     multiAccountPool.syncProfiles(profiles)
     multiAccountPool.setPreferredAccount(accountStore.getPreferredAccountId())
-    if (hadEnabledAccount && !hasEnabledAccount) {
+    if (previous.length && !enabledAccountIds.length) {
       pool.invalidateCatalog()
       pool.notifyStatusChange()
-    } else if (!hadEnabledAccount && hasEnabledAccount && prewarmIfFirst && cfg.enabled) {
+    } else if (prewarmIfFirst && cfg.enabled && enabledAccountIds.some(id => !previous.includes(id))) {
       void pool.refreshModels().catch(() => {})
     }
   }
@@ -545,7 +545,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       }
       // A menu may already hold a catalog from before this plugin was reloaded.
       // Prime the actual read-only ACP catalog (no prompt, MCP or fabricated model IDs).
-      if (hasEnabledAccount) void pool.refreshModels().catch(() => { /* pool owns status and retry */ })
+      if (enabledAccountIds.length) void pool.refreshModels().catch(() => { /* pool owns status and retry */ })
       else notifyHostModels()
     }
   }
@@ -663,6 +663,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
         const validIds = new Set([...hostAccountIds, ...accountStore.listManaged().map(a => a.id)])
         accountStore.setPreferredAccount(accountId, validIds)
         pool.switchActiveAccount(accountId)
+        if (cfg.enabled) void pool.refreshModels().catch(() => {})
       },
       updateAccount: async (body) => {
         const targetId = typeof body.accountId === 'string' ? body.accountId.trim().toLowerCase() : ''

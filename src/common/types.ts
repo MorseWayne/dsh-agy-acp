@@ -435,6 +435,8 @@ export interface AccountProvider {
   getPreferredAccountId?(): string | null
   /** `undefined` is a model-independent menu discovery. Actual requests (including an empty CLI default) use a string. */
   acquire(sessionKey: string, model: string | undefined, excludeAccountIds?: ReadonlySet<string>): Promise<AccountLease>
+  /** Read acquire's eligibility gate without a lease; omitted model checks only account-wide blocks. */
+  isAccountEligible?(accountId: string, model?: string): boolean
   reportSuccess?(accountId: string, model: string): void
   reportFailure?(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void
   /** Record that an account completed a verified upstream operation without altering cooldowns. */

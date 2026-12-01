@@ -121,6 +121,17 @@ export class AcpAdapter extends LlmAdapter {
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     signal?.throwIfAborted()
     this.deps.pool.assertModelAccountAvailable(model)
+    if (this.deps.pool.isStrictModelRoute(model)) {
+      const selected = await this.deps.pool.resolveCallModelCapabilities(model, signal).catch((err: unknown) => {
+        signal?.throwIfAborted()
+        if (err instanceof LlmError) throw err
+        throw new LlmError(formatCatalogProbeError(err), 'DISCOVERY_FAILED', { cause: err })
+      })
+      signal?.throwIfAborted()
+      const caps = selected?.capabilities
+      return this.modelInfo(model, caps?.model, caps?.image && this.deps.readImage ? ['text', 'image'] : ['text'],
+        caps?.contextWindow ?? this.deps.pool.defaultContextWindowFor(model))
+    }
     const models = await this.deps.pool.refreshModels(undefined, signal).catch((err: unknown) => {
       signal?.throwIfAborted()
       if (err instanceof LlmError) throw err
@@ -281,7 +292,7 @@ export class AcpAdapter extends LlmAdapter {
           requestedModel,
           triedAccounts.size > 0 ? triedAccounts : undefined,
           undefined,
-          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true },
+          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true, effort: options.reasoningEffort },
         ))
       } catch (err) {
         if (err instanceof UnsupportedModelError && retryUnsupported(err)) continue
@@ -331,7 +342,7 @@ export class AcpAdapter extends LlmAdapter {
           effort: options.reasoningEffort,
           configuredEffort: cfg.defaultEffort,
           mode: targetMode,
-          verifySelection,
+          verifySelection: verifySelection || Boolean(requestedModel || options.reasoningEffort),
         })
       } catch (err) {
         if (err instanceof AcpProcessExitError) {

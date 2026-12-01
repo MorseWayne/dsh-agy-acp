@@ -434,17 +434,20 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     return resolveModelAccountRoute(this.modelRouting, model)?.rule.fallback === 'strict'
   }
 
+  isAccountEligible(accountId: string, model?: string): boolean {
+    const family = model === undefined ? undefined : classifyModelFamily(model)
+    return !this.accountBlock(this.accounts.get(accountId), family, this.now())
+  }
+
   shouldSwitchSessionAccount(currentAccountId: string, model: string, exclude?: ReadonlySet<string>): boolean {
-    if (!this.isEnabled(currentAccountId)) return true
-    const rule = resolveModelAccountRoute(this.modelRouting, model)?.rule
-    if (!model.trim() && !rule) return false
     const now = this.now()
     const family = classifyModelFamily(model)
     const healthy = (id: string) => !this.accountBlock(this.accounts.get(id), family, now, exclude)
-    if (rule?.accountId === AUTO_ACCOUNT_ID) return !healthy(currentAccountId)
+    if (!healthy(currentAccountId)) return true
+    const rule = resolveModelAccountRoute(this.modelRouting, model)?.rule
+    if ((!model.trim() && !rule) || rule?.accountId === AUTO_ACCOUNT_ID) return false
     const target = rule?.accountId ?? this.preferredAccountId
-    if (!target || target === currentAccountId) return rule?.fallback === 'strict' && !healthy(currentAccountId)
-    return rule?.fallback === 'strict' || healthy(target) || (rule !== undefined && !healthy(currentAccountId))
+    return Boolean(target && target !== currentAccountId && (rule?.fallback === 'strict' || healthy(target)))
   }
 
   getPreferredAccountId(): string | null {
@@ -551,7 +554,9 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     const routing = this.modelRouting
     const rule = model === undefined ? undefined : resolveModelAccountRoute(routing, model)?.rule
     const targetId = rule ? (rule.accountId === AUTO_ACCOUNT_ID ? null : rule.accountId) : this.preferredAccountId
-    const family = classifyModelFamily(model ?? '')
+    // Catalog handshakes have no model; an empty string is still an actual request and uses the 'other' family.
+    const family = model === undefined ? undefined : classifyModelFamily(model)
+    const scope = family === undefined ? 'catalog discovery' : `model family "${family}"`
     const now = this.now()
 
     const candidates: InternalAccountState[] = []
@@ -575,13 +580,13 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       if (!this.profiles.some(p => p.enabled !== false)) throw new Error(NO_ENABLED_ACCOUNTS)
       if (tosBlockedCount > 0 && !Number.isFinite(earliestReset)) {
         throw new Error(
-          `No healthy accounts available for model family "${family}": ${tosBlockedCount} account(s) quarantined due to TOS violation`,
+          `No healthy accounts available for ${scope}: ${tosBlockedCount} account(s) quarantined due to TOS violation`,
         )
       }
       const waitHint = Number.isFinite(earliestReset)
         ? ` (earliest recovery in ${Math.max(1, Math.ceil((earliestReset - now) / 1000))}s)`
         : ''
-      throw new Error(`No healthy accounts available for model family "${family}"${waitHint}`)
+      throw new Error(`No healthy accounts available for ${scope}${waitHint}`)
     }
 
     // Neither an explicit preference nor stickiness can override the health/exclusion filter.
@@ -591,9 +596,11 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
 
     if (!chosen) {
       candidates.sort((a, b) => {
-        const qa = this.effectiveRemainingQuota(a, family, now)
-        const qb = this.effectiveRemainingQuota(b, family, now)
-        if (Math.abs(qb - qa) > 0.05) return qb - qa
+        if (family !== undefined) {
+          const qa = this.effectiveRemainingQuota(a, family, now)
+          const qb = this.effectiveRemainingQuota(b, family, now)
+          if (Math.abs(qb - qa) > 0.05) return qb - qa
+        }
         if (a.activeLeases !== b.activeLeases) return a.activeLeases - b.activeLeases
         return (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0)
       })
@@ -779,8 +786,8 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     return st
   }
 
-  /** Single eligibility gate for both selecting a lease and reusing an existing session. */
-  private accountBlock(acc: InternalAccountState | undefined, family: ModelFamily, now: number, exclude?: ReadonlySet<string>): AccountBlock | null {
+  /** Shared eligibility gate. Model-independent discovery ignores family-specific cooldown and quota. */
+  private accountBlock(acc: InternalAccountState | undefined, family: ModelFamily | undefined, now: number, exclude?: ReadonlySet<string>): AccountBlock | null {
     if (!acc) return { kind: 'missing' }
     if (acc.profile.enabled === false) return { kind: 'disabled' }
     if (exclude?.has(acc.profile.id)) return { kind: 'excluded' }
@@ -796,7 +803,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       }
     }
 
-    const st = acc.families.get(family)
+    const st = family === undefined ? undefined : acc.families.get(family)
     if (st) {
       if (st.cooldownUntil !== undefined && st.cooldownUntil > now) {
         kind = 'cooldown'
