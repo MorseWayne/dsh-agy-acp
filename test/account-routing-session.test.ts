@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AcpClient } from '../src/acp/client.ts'
@@ -245,3 +245,242 @@ for (const scenario of ['strict-429', 'strict-geo', 'auto-429', 'auto-tos'] as c
     }
   })
 }
+
+async function collectRoutingTurn(stream: AsyncIterable<StreamChunk>) {
+  const chunks: StreamChunk[] = []
+  for await (const chunk of stream) chunks.push(chunk)
+  return {
+    text: chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+    finish: chunks.find(c => c.type === 'finish')?.reason,
+  }
+}
+
+async function assertRoutingFailure(stream: AsyncIterable<StreamChunk>) {
+  // Preflight can reject, while a turn that has started can report a terminal stream error.
+  let error: unknown
+  let text = ''
+  let finish: Extract<StreamChunk, { type: 'finish' }>['reason'] | undefined
+  try {
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      if (chunk.type === 'finish') {
+        assert.equal(finish, undefined, 'only one finish is allowed')
+        finish = chunk.reason
+      }
+    }
+  } catch (err) { error = err }
+  assert.equal(text, '', 'never prompt the wrong model')
+  if (error !== undefined) {
+    assert.equal(finish, undefined)
+    assert.ok(error instanceof Error && error.message.trim())
+    return error.message
+  }
+  assert.ok(finish?.kind === 'error' && finish.failure.message.trim(), 'must not complete with an empty stream')
+  return finish.failure.message
+}
+
+function createRoutingHarness(t: TestContext, cfg: ReturnType<typeof resolveConfig>, sessionIndex?: SessionIndex) {
+  const accounts = new MultiAccountPool({ accounts: cfg.accounts, preferredAccountId: cfg.accounts[0]?.id,
+    modelRouting: cfg.modelAccountRouting })
+  const prepareArgv = t.mock.fn(fakeHost.prepareArgv)
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: accounts, getConfig: () => cfg, resolveBin: () => fakeAgy,
+    prepareArgv, sessionIndex })
+  t.after(() => pool.dispose())
+  const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg })
+  return { accounts, pool, adapter, prepareArgv }
+}
+
+async function runNeonAuxiliary(pool: AcpSessionPool, verifySelection?: true) {
+  let text = ''
+  const result = await pool.runAuxiliaryPrompt({ model: gemini, systemPromptAppend: '',
+    ...(verifySelection ? { verifySelection } : {}),
+    systemFallbackBlock: { type: 'text', text: 'Title' }, prompt: [{ type: 'text', text: 'aux test' }],
+    onUpdate: update => {
+      if (update.sessionUpdate === 'agent_message_chunk') {
+        const content = update.content as { type?: string; text?: string } | undefined
+        if (content?.type === 'text' && typeof content.text === 'string') text += content.text
+      }
+    },
+  })
+  assert.equal(result.stopReason, 'end_turn')
+  return text
+}
+
+const routingOptions = (model: string, sessionId: string, text = 'hello') => ({
+  ...chatOptions(model), sessionId, messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+}) as GenerateOptions
+const limited = { id: 'limited', env: { FAKE_ADVERTISED_MODELS: claude, FAKE_ACCOUNT_TAG: 'limited' } }
+const neonPeer = (id: string) => ({ id, env: { FAKE_ADVERTISED_MODELS: `${claude},${gemini}`, FAKE_ACCOUNT_TAG: id, FAKE_ECHO_MODEL: '1' } })
+
+// A supported fallback may replace the old native session; later turns reuse that replacement.
+test('prepared chat fails over past an unsupported account and reuses the supported replacement', async t => {
+  const { accounts, pool, adapter, prepareArgv } = createRoutingHarness(t, resolveConfig({ accounts: [
+    { id: 'primary', env: { FAKE_FORCE_429: '1' } }, limited, neonPeer('backup'),
+  ] }))
+  const neon = await adapter.prepareCall(PROVIDER_ID, gemini)
+  const turn = (id: string) => collectRoutingTurn(neon.stream(routingOptions(gemini, id)))
+  const first = await turn('failover-chat')
+  assert.equal(first.finish?.kind, 'stop')
+  assert.match(first.text, /^<backup> .*model=gemini-4-neon/)
+  assert.equal(accounts.getHealthSnapshots().find(a => a.id === 'limited')?.lastError, null)
+
+  accounts.setPreferredAccount('limited')
+  const before = prepareArgv.mock.callCount()
+  assert.match((await turn('skip-known-chat')).text, /^<backup>/)
+  assert.equal(prepareArgv.mock.callCount() - before, 1, 'skip the known-unsupported preferred account')
+
+  const sonnet = await adapter.prepareCall(PROVIDER_ID, claude)
+  const original = await collectRoutingTurn(sonnet.stream(routingOptions(claude, 'switch-chat')))
+  assert.match(original.text, /^<limited>/)
+  assert.match((await turn('switch-chat')).text, /^<backup> \[sess_\d+#1\]/)
+  const replacement = pool.getStatus().sessions.find(s => s.dshSessionKey === 'switch-chat')
+  assert.equal(replacement?.accountId, 'backup')
+  assert.match((await turn('switch-chat')).text, /^<backup> \[sess_\d+#2\]/)
+})
+
+for (const route of ['strict same account', 'strict other account', 'no alternative'] as const) {
+  test(`Claude → unsupported Neon → Claude preserves the native session (${route})`, async t => {
+    const strictTarget = route === 'no alternative' ? undefined : route === 'strict same account' ? 'limited' : 'other-limited'
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-unsupported-model-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const indexPath = path.join(dir, 'index.json')
+    const sessionIndex = new SessionIndex({ filePath: indexPath })
+    const { adapter, pool, accounts } = createRoutingHarness(t, resolveConfig({
+      accounts: [{ ...limited, env: { ...limited.env, FAKE_SESSION_STORE_FILE: path.join(dir, 'native.json') } },
+        ...(route === 'strict other account' ? [{ id: 'other-limited', env: { FAKE_ADVERTISED_MODELS: claude } }] : []),
+        ...(strictTarget ? [neonPeer('backup')] : [])],
+      modelAccountRouting: strictTarget ? { models: { [gemini]: { accountId: strictTarget, fallback: 'strict' } } } : undefined,
+    }), sessionIndex)
+    const sonnet = await adapter.prepareCall(PROVIDER_ID, claude)
+    const claudeTurn = () => collectRoutingTurn(sonnet.stream(routingOptions(claude, 'keep-chat')))
+    const first = await claudeTurn()
+    assert.equal(first.finish?.kind, 'stop')
+    const nativeId = /^<limited> \[(sess_\d+)#1\]/.exec(first.text)?.[1]
+    assert.ok(nativeId)
+
+    const neon = await adapter.prepareCall(PROVIDER_ID, gemini)
+    assert.match(await assertRoutingFailure(neon.stream(routingOptions(gemini, 'keep-chat'))), /gemini-4-neon/)
+    const live = pool.getStatus().sessions.find(s => s.dshSessionKey === 'keep-chat')
+    const saved = new SessionIndex({ filePath: indexPath }).get('keep-chat')
+    assert.deepEqual([live?.accountId, live?.acpSessionId], ['limited', nativeId])
+    assert.deepEqual([saved?.accountId, saved?.acpSessionId], ['limited', nativeId])
+
+    const last = await claudeTurn()
+    assert.equal(last.finish?.kind, 'stop')
+    assert.ok(last.text.startsWith(`<limited> [${nativeId}#2]`), last.text)
+    if (strictTarget) {
+      assert.match(await assertRoutingFailure(neon.stream(routingOptions(gemini, 'new-chat'))), /gemini-4-neon/)
+      assert.equal(pool.getStatus().activeSessions, 1, 'a rejected new conversation must not leave another active session')
+      assert.equal(sessionIndex.get('new-chat'), undefined)
+      assert.equal(accounts.getHealthSnapshots().find(a => a.id === 'backup')?.lastUsedAt, null)
+    }
+  })
+}
+
+test('unsupported-model exclusion plus geo cooldown does not produce an empty stream or repeat native attempts', async t => {
+  const geo = neonPeer('geo')
+  const { adapter, pool, prepareArgv } = createRoutingHarness(t, resolveConfig({ geoFenceMode: 'block',
+    accounts: [{ ...geo, env: { ...geo.env, FAKE_FORCE_GEO_400: '1' } }, limited],
+    modelAccountRouting: { models: { [claude]: { accountId: 'limited', fallback: 'strict' } } },
+  }))
+  const sonnet = await adapter.prepareCall(PROVIDER_ID, claude)
+  assert.match((await collectRoutingTurn(sonnet.stream(routingOptions(claude, 'warm')))).text, /^<limited>/)
+  const neon = await adapter.prepareCall(PROVIDER_ID, gemini)
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt')
+  const before = prepareArgv.mock.callCount()
+  assert.match(await assertRoutingFailure(neon.stream(routingOptions(gemini, 'geo-chat'))), /地域|geo|location|gemini-4-neon/i)
+  assert.equal(prompts.mock.callCount(), 1, 'only the Neon-capable account can receive the prompt')
+  assert.ok(prepareArgv.mock.callCount() - before <= 2, 'each account may launch at most once')
+  assert.equal(pool.getStatus().accounts.find(a => a.id === 'geo')?.egress?.probeSource, 'runtime-400')
+
+  const cooled = prepareArgv.mock.callCount()
+  assert.match(await assertRoutingFailure(neon.stream(routingOptions(gemini, 'geo-chat'))), /地域|geo|location|gemini-4-neon/i)
+  assert.equal(prompts.mock.callCount(), 1, 'the geo-cooled account cannot receive another prompt')
+  assert.ok(prepareArgv.mock.callCount() - cooled <= 1, 'only one bounded recheck while the other account is cooled')
+})
+
+test('auxiliary explicitly selects the requested model by default, even after switching accounts', async t => {
+  const { pool } = createRoutingHarness(t, resolveConfig({ accounts: [limited, neonPeer('backup')] }))
+  assert.match(await runNeonAuxiliary(pool), /^<backup> .*model=gemini-4-neon/)
+  assert.equal(pool.getStatus().activeSessions, 0)
+})
+
+test('one advertised model selection returning the old value does not poison future routing', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-ignored-model-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const marker = path.join(dir, 'ignored-model')
+  const flaky = neonPeer('flaky')
+  const { pool } = createRoutingHarness(t, resolveConfig({ accounts: [
+    { ...flaky, env: { ...flaky.env, FAKE_IGNORE_MODEL_SET_ONCE_FILE: marker } }, neonPeer('backup'),
+  ] }))
+  assert.match(await runNeonAuxiliary(pool, true), /^<backup> .*model=gemini-4-neon/)
+  assert.equal(readFileSync(marker, 'utf8'), gemini, 'the advertised selection was attempted and ignored once')
+  assert.match(await runNeonAuxiliary(pool, true), /^<flaky> .*model=gemini-4-neon/)
+})
+
+test('a stale model exclusion permits a bounded recheck when other accounts cannot run', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-stale-model-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const catalog = path.join(dir, 'models')
+  writeFileSync(catalog, claude)
+  const recovered = neonPeer('recovered')
+  const { pool, accounts, prepareArgv } = createRoutingHarness(t, resolveConfig({ accounts: [
+    { ...recovered, env: { ...recovered.env, FAKE_ADVERTISED_MODELS_FILE: catalog } }, neonPeer('backup'),
+  ] }))
+  assert.match(await runNeonAuxiliary(pool, true), /^<backup> .*model=gemini-4-neon/)
+  accounts.reportFailure('backup', gemini, 'HTTP 429 RESOURCE_EXHAUSTED')
+  const before = prepareArgv.mock.callCount()
+  await assert.rejects(runNeonAuxiliary(pool, true), Error)
+  assert.ok(prepareArgv.mock.callCount() - before <= 1, 'stale exclusion does not loop if the original account is still unsupported')
+
+  writeFileSync(catalog, `${claude},${gemini}`)
+  const changed = prepareArgv.mock.callCount()
+  assert.match(await runNeonAuxiliary(pool, true), /^<recovered> .*model=gemini-4-neon/)
+  assert.equal(prepareArgv.mock.callCount() - changed, 1)
+  accounts.clearCooldown('backup')
+  assert.match(await runNeonAuxiliary(pool, true), /^<recovered> .*model=gemini-4-neon/)
+})
+
+test('a live session can recheck a stale model catalog when its backup is cooling down', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-stale-live-model-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const catalog = path.join(dir, 'models')
+  writeFileSync(catalog, claude)
+  const primary = neonPeer('primary')
+  const indexPath = path.join(dir, 'index.json')
+  const sessionIndex = new SessionIndex({ filePath: indexPath })
+  const { adapter, accounts, pool, prepareArgv } = createRoutingHarness(t, resolveConfig({ accounts: [
+    { ...primary, env: { ...primary.env, FAKE_ADVERTISED_MODELS_FILE: catalog } }, neonPeer('backup'),
+  ] }), sessionIndex)
+  const sonnet = await adapter.prepareCall(PROVIDER_ID, claude)
+  const neon = await adapter.prepareCall(PROVIDER_ID, gemini)
+  const claudeTurn = () => collectRoutingTurn(sonnet.stream(routingOptions(claude, 'stale-live')))
+  const neonTurn = () => neon.stream(routingOptions(gemini, 'stale-live'))
+  const first = await claudeTurn()
+  assert.equal(first.finish?.kind, 'stop')
+  const nativeId = /^<primary> \[(sess_\d+)#1\] model=claude-sonnet-5-5/.exec(first.text)?.[1]
+  assert.ok(nativeId)
+
+  accounts.reportFailure('backup', gemini, 'HTTP 429 RESOURCE_EXHAUSTED')
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt')
+  const beforeFailure = prepareArgv.mock.callCount()
+  assert.match(await assertRoutingFailure(neonTurn()), /gemini-(?:4-neon|pro)/)
+  assert.equal(prompts.mock.callCount(), 0)
+  assert.ok(prepareArgv.mock.callCount() - beforeFailure <= 2, 'failed recheck must be bounded')
+  const live = pool.getStatus().sessions.find(s => s.dshSessionKey === 'stale-live')
+  const saved = new SessionIndex({ filePath: indexPath }).get('stale-live')
+  assert.deepEqual([live?.accountId, live?.acpSessionId], ['primary', nativeId])
+  assert.deepEqual([saved?.accountId, saved?.acpSessionId], ['primary', nativeId])
+  assert.ok((await claudeTurn()).text.startsWith(`<primary> [${nativeId}#2] model=${claude}`))
+
+  // Only a fresh session handshake sees the model added to the peer's catalog.
+  writeFileSync(catalog, `${claude},${gemini}`)
+  const beforeRecovery = prepareArgv.mock.callCount()
+  const promptsBeforeRecovery = prompts.mock.callCount()
+  const recovered = await collectRoutingTurn(neonTurn())
+  assert.equal(recovered.finish?.kind, 'stop')
+  assert.match(recovered.text, /^<primary> .*model=gemini-4-neon/)
+  assert.equal(prompts.mock.callCount() - promptsBeforeRecovery, 1, 'no prompt was sent to the cooled backup')
+  const launches = prepareArgv.mock.callCount() - beforeRecovery
+  assert.ok(launches >= 1 && launches <= 2, 'recover through a bounded fresh handshake')
+})

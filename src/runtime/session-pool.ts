@@ -71,6 +71,17 @@ export class EgressCheckError extends Error {
   }
 }
 
+export class UnsupportedModelError extends Error {
+  constructor(
+    readonly accountId: string,
+    readonly model: string,
+    message = `ACP account ${accountId} did not advertise model ${model}`,
+  ) {
+    super(message)
+    this.name = 'UnsupportedModelError'
+  }
+}
+
 export interface ManagedAcpSession {
   models: AcpModelOption[]
   modelRoutes: ModelCatalog['routes']
@@ -122,6 +133,8 @@ function emptyUsageTotals(): UsageTotals {
 
 interface AccountModelCatalog {
   catalog: ModelCatalog
+  complete?: boolean
+  unsupportedModels?: Set<string>
   image?: boolean
   windows: Map<string, number>
 }
@@ -244,12 +257,12 @@ export class AcpSessionPool extends EventEmitter {
     return this.accountProvider.getHealthSnapshots?.().find(a => a.id === accountId)?.label ?? accountId
   }
 
-  private findActiveGeoBlockedError(): EgressBlockedError | null {
+  private findActiveGeoBlockedError(exclude?: ReadonlySet<string>): EgressBlockedError | null {
     const mode = this.deps.getConfig().geoFenceMode
     if (mode === 'off' || mode === 'warn') return null
     const now = Date.now()
     for (const acc of this.accountProvider.getHealthSnapshots?.() ?? []) {
-      if (!acc.enabled) continue
+      if (!acc.enabled || exclude?.has(acc.id)) continue
       const env = this.accountProvider.getAccountEnv?.(acc.id)
       const snap = this.egressGuard.getSnapshot(acc.id, env)
       if (!snap || snap.expiresAt <= now) continue
@@ -260,6 +273,34 @@ export class AcpSessionPool extends EventEmitter {
     return null
   }
 
+  private recordUnsupportedModel(accountId: string, model: string): void {
+    if (!model.trim() || this.disposed || !this.accountStates().some(a => a.enabled && a.id === accountId)) return
+    const account: AccountModelCatalog = this.accountCatalogs.get(accountId) ?? {
+      catalog: { models: [], routes: new Map() },
+      windows: new Map(),
+    }
+    account.unsupportedModels ??= new Set()
+    account.unsupportedModels.add(model)
+    this.accountCatalogs.set(accountId, account)
+  }
+
+  private isAccountModelKnownUnsupported(accountId: string, model: string): boolean {
+    if (!model.trim()) return false
+    const entry = this.accountCatalogs.get(accountId)
+    if (!entry) return false
+    if (entry.unsupportedModels?.has(model)) return true
+    return Boolean(entry.complete && !entry.catalog.routes.has(model))
+  }
+
+  private excludeUnsupportedAccounts(model: string | undefined, exclude?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+    if (!model?.trim() || this.isStrictModelRoute(model)) return exclude
+    const merged = new Set(exclude)
+    for (const { id, enabled } of this.accountStates()) {
+      if (enabled && this.isAccountModelKnownUnsupported(id, model)) merged.add(id)
+    }
+    return merged.size === (exclude?.size ?? 0) ? exclude : merged
+  }
+
   private async acquireAccountLease(
     sessionKey: string,
     model: string | undefined,
@@ -268,16 +309,26 @@ export class AcpSessionPool extends EventEmitter {
     try {
       if (model !== undefined) this.assertModelAccountAvailable(model)
       else if (this.enabledAccountCount() === 0) throw new Error(NO_ENABLED_ACCOUNTS)
+      const effectiveExclude = this.excludeUnsupportedAccounts(model, excludeAccountIds)
       const started = this.leaseRevision
-      const lease = await this.accountProvider.acquire(sessionKey, model, excludeAccountIds)
+      let lease: AccountLease
+      try {
+        lease = await this.accountProvider.acquire(sessionKey, model, effectiveExclude)
+      } catch (err) {
+        // Entitlements can change. Relax only the catalog hint, never scheduler health,
+        // a strict binding, or accounts already tried by this request.
+        if (effectiveExclude === excludeAccountIds || !isNoHealthyAccounts(err) || this.isStrictModelRoute(model ?? '')) throw err
+        lease = await this.accountProvider.acquire(sessionKey, model, excludeAccountIds)
+      }
       try {
         this.assertAccountEnabled(lease.accountId)
+        if (excludeAccountIds?.has(lease.accountId)) throw new Error(`ACP scheduler returned already-tried account ${lease.accountId}`)
         if (this.generation(lease.accountId).revision > started) throw new Error('Account credentials changed during lease acquisition; retry')
         return lease
       } catch (err) { lease.release(); throw err }
     } catch (err) {
-      if (err instanceof Error && /No healthy accounts available/i.test(err.message)) {
-        const geoErr = this.findActiveGeoBlockedError()
+      if (isNoHealthyAccounts(err)) {
+        const geoErr = this.findActiveGeoBlockedError(excludeAccountIds)
         if (geoErr) throw geoErr
       }
       throw err
@@ -818,7 +869,7 @@ export class AcpSessionPool extends EventEmitter {
     const key = session.dshSessionKey
     const launchPolicy = this.policy(key)
     this.assertAccountEnabled(session.accountId)
-    if (this.sessions.get(key) !== session || this.active.has(key) || this.policies.get(key) !== policyKey(launchPolicy)) {
+    if (this.sessions.get(key) !== session || this.active.has(key) || this.opening.has(key) || this.policies.get(key) !== policyKey(launchPolicy)) {
       throw new Error('ACP session policy changed or session is busy; retry the turn')
     }
     signal?.throwIfAborted()
@@ -881,7 +932,6 @@ export class AcpSessionPool extends EventEmitter {
       const initResult = await client.initialize()
       if (business) await client.authenticate('oauth-business')
       signal.throwIfAborted()
-      if (typeof account === 'string') this.initResult = initResult
       return { client, initResult }
     } catch (err) {
       client.dispose(); signal.throwIfAborted()
@@ -896,7 +946,7 @@ export class AcpSessionPool extends EventEmitter {
     model = '',
     exclude?: ReadonlySet<string>,
     systemPrompt?: { append: string; hash: string },
-    options?: { forceNew?: boolean },
+    options?: { forceNew?: boolean; checkReplacementModel?: boolean },
   ): Promise<{ client: AcpClient; session: ManagedAcpSession; created: boolean }> {
     if (this.disposed || this.opening.has(key)) throw new Error('ACP session unavailable or opening')
     this.assertModelAccountAvailable(model)
@@ -909,26 +959,34 @@ export class AcpSessionPool extends EventEmitter {
     if (options?.forceNew) {
       this.deps.sessionIndex?.delete(key)
     }
+    const effectiveExclude = this.excludeUnsupportedAccounts(model, exclude)
     const existing = this.sessions.get(key)
     const current = this.clients.get(key)
+    const refreshLive = options?.checkReplacementModel && existing && model && model !== existing.currentModel &&
+      !existing.modelRoutes.has(model)
     if (
-      !options?.forceNew &&
+      !options?.forceNew && !refreshLive &&
+      // A model hint must not mask an unhealthy live account. Let the scheduler decide.
+      (!options?.checkReplacementModel || effectiveExclude === exclude) &&
       existing &&
       current?.isRunning &&
       this.accountStates().some(a => a.enabled && a.id === existing.accountId) &&
-      !exclude?.has(existing.accountId) &&
-      !this.accountProvider.shouldSwitchSessionAccount?.(existing.accountId, model, exclude) &&
+      !effectiveExclude?.has(existing.accountId) &&
+      !this.accountProvider.shouldSwitchSessionAccount?.(existing.accountId, model, effectiveExclude) &&
       this.policies.get(key) === fingerprint
     ) {
       const existingEnv = this.accountEnvFor(existing)
       await this.assertEgressAllowed(existing.accountId, existingEnv, this.lifetime.signal)
       if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
-      existing.routingModel = model || existing.currentModel
+      if (!options?.checkReplacementModel) existing.routingModel = model || existing.currentModel
       existing.lastActiveAt = Date.now()
       this.deps.sessionIndex?.updateMeta(key, { touch: true })
       return { client: current, session: existing, created: false }
     }
-    if (existing || current) this.invalidate(key)
+    // Only an idle, still-authorized live binding is eligible for a model handoff.
+    const preserve = options?.checkReplacementModel && model && !options.forceNew && existing && current?.isRunning &&
+      this.policies.get(key) === fingerprint && this.accountStates().some(a => a.id === existing.accountId && a.enabled)
+    if (!preserve && (existing || current)) this.invalidate(key)
     const opening = new AbortController()
     this.opening.set(key, opening)
     const stopOpening = () => client?.dispose(opening.signal.reason)
@@ -944,6 +1002,12 @@ export class AcpSessionPool extends EventEmitter {
       opening.signal.throwIfAborted()
       await this.assertEgressAllowed(lease.accountId, lease.env, opening.signal)
       opening.signal.throwIfAborted()
+
+      // Keep a scheduler-confirmed live session unless its selector itself needs a fresh handshake.
+      if (preserve && lease.accountId === existing.accountId && !refreshLive) {
+        if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
+        return { client: current, session: existing, created: false }
+      }
 
       const makePermissionBridge = () => async (req: RequestPermissionParams): Promise<RequestPermissionResult> => {
         const turn = this.active.get(key)
@@ -1003,8 +1067,30 @@ export class AcpSessionPool extends EventEmitter {
       client = launched.client
       const supportsSystemPromptAppend = Boolean(launched.initResult.agentCapabilities?._meta?.antigravity?.systemPrompt?.append)
       opening.signal.throwIfAborted()
+      let sessionResult: SessionNewResult | undefined
+      let selected: Awaited<ReturnType<AcpSessionPool['selectAdvertisedModel']>> | undefined
+      if (preserve) {
+        // No prompt, permission or MCP authority until the replacement has proven its model.
+        // With no bridge this is the real session. A bridge must be reissued, not shared.
+        sessionResult = await client.sessionNew({ cwd, mcpServers: [] })
+        try {
+          selected = await this.selectAdvertisedModel(client, sessionResult, lease.accountId, model)
+          opening.signal.throwIfAborted()
+          if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
+        } catch (err) {
+          if (!opening.signal.aborted) await this.finishHelperSession(client, launched.initResult, sessionResult.sessionId)
+          throw err
+        }
+        this.releaseLiveSession(key)
+      }
       const mcpServers = await this.deps.getMcpServers?.(key, { preferHttp: supportsMcpHttp(launched.initResult) }) ?? []
       opening.signal.throwIfAborted()
+      if (sessionResult && mcpServers.length) {
+        await this.finishHelperSession(client, launched.initResult, sessionResult.sessionId)
+        opening.signal.throwIfAborted()
+        sessionResult = undefined
+        selected = undefined
+      }
 
       this.assertAccountEnabled(lease.accountId)
       const persisted = !options?.forceNew ? this.deps.sessionIndex?.get(key) : undefined
@@ -1016,7 +1102,6 @@ export class AcpSessionPool extends EventEmitter {
         persisted.policyFingerprint === fingerprint,
       )
 
-      let sessionResult: SessionNewResult | undefined
       let resumedFromDisk = false
       let resumedVia: 'resume' | 'load' | undefined
       // Ignore replayed conversation content. Only the latest three kinds of metadata affect a restored session.
@@ -1027,7 +1112,7 @@ export class AcpSessionPool extends EventEmitter {
         bufferedLoadUpdates.set(u.sessionUpdate, u)
       }
 
-      if (persistedMatches && persisted) {
+      if (!preserve && persistedMatches && persisted) {
         // Never inject DSH's host system prompt via `_meta.antigravity.systemPrompt.append`:
         // Google Cloud Code upstream returns HTTP 429 RESOURCE_EXHAUSTED (triggering ~2.5m silent
         // agy retries) when native `systemInstruction` contains third-party harness identity.
@@ -1086,11 +1171,16 @@ export class AcpSessionPool extends EventEmitter {
       }
 
       opening.signal.throwIfAborted()
+      if (!selected && !resumedFromDisk && options?.checkReplacementModel && model && (preserve || persisted)) {
+        // A cold native binding (or the second, bridged handshake) is not replaced on rejection.
+        selected = await this.selectAdvertisedModel(client, sessionResult, lease.accountId, model)
+        opening.signal.throwIfAborted()
+      }
       if (policyKey(this.policy(key)) !== fingerprint) throw new Error('DSH session policy changed during startup')
       const { routes: modelRoutes, models } = this.captureCatalogFromSession(sessionResult, {
-        accountId: lease.accountId, image: launched.initResult.agentCapabilities?.promptCapabilities?.image === true,
+        accountId: lease.accountId, initResult: launched.initResult, image: launched.initResult.agentCapabilities?.promptCapabilities?.image === true,
       })
-      const configOptions = sessionResult.configOptions ?? []
+      const configOptions = selected?.configOptions ?? sessionResult.configOptions ?? []
       const appliedSystemHash = resumedFromDisk ? (persisted?.appliedSystemHash ?? null) : null
       const mcpTransport: ManagedAcpSession['mcpTransport'] =
         mcpServers.length === 0
@@ -1106,7 +1196,7 @@ export class AcpSessionPool extends EventEmitter {
         accountId: lease.accountId,
         cwd,
         routingModel: model,
-        currentModel: findCurrentOption(configOptions, 'model') ?? sessionResult.models?.currentModelId ?? '',
+        currentModel: selected?.currentModel ?? findCurrentOption(configOptions, 'model') ?? sessionResult.models?.currentModelId ?? '',
         currentEffort: findCurrentOption(configOptions, 'thought_level') ?? '',
         currentMode: findCurrentOption(configOptions, 'mode') ?? sessionResult.modes?.currentModeId ?? '',
         ...(resumedFromDisk && persisted?.title ? { title: persisted.title } : {}),
@@ -1146,9 +1236,56 @@ export class AcpSessionPool extends EventEmitter {
       return { client, session, created: !resumedFromDisk }
     } catch (err) {
       client?.dispose()
-      this.deps.onSessionClosed?.(key)
+      if (!preserve || !this.owns(existing)) this.deps.onSessionClosed?.(key)
       throw err
     } finally { unlinkGeneration?.(); opening.signal.removeEventListener('abort', stopOpening); this.opening.delete(key); lease?.release() }
+  }
+
+  /** Select the requested identity on the actual peer; a stale echo is not evidence of missing entitlement. */
+  private async selectAdvertisedModel(client: AcpClient, setup: SessionNewResult, accountId: string, model: string,
+    configOptions = setup.configOptions ?? []) {
+    const route = modelCatalog(setup).routes.get(model)
+    const target = route?.value ?? model
+    let currentModel = findCurrentOption(configOptions, 'model') ?? setup.models?.currentModelId ?? ''
+    if (target && target !== currentModel) {
+      if (route?.kind === 'legacy') {
+        await client.request('session/set_model', { sessionId: setup.sessionId, modelId: target }, 15_000)
+        currentModel = target
+      } else {
+        const selector = selectOption(configOptions, 'model')
+        if (!route && !values(selector).some(o => o.value === target)) {
+          this.recordUnsupportedModel(accountId, model)
+          throw new UnsupportedModelError(accountId, model)
+        }
+        const result = await client.sessionSetConfigOption({ sessionId: setup.sessionId, configId: selector?.id ?? 'model', value: target })
+        if (result.configOptions) configOptions = result.configOptions
+        currentModel = findCurrentOption(result.configOptions ?? [], 'model') ?? target
+        if (currentModel !== target) {
+          throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select model ${model}`)
+        }
+      }
+    }
+    if (route?.kind === 'config' && route.effort) {
+      // The fixed level is part of the model ID, not an optional reasoning preference.
+      const thought = selectOption(configOptions, 'thought_level')
+      if (thought?.currentValue !== route.effort) {
+        if (!thought || !values(thought).some(v => v.value === route.effort)) {
+          throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not advertise the fixed effort for ${model}`)
+        }
+        const res = await client.sessionSetConfigOption({ sessionId: setup.sessionId, configId: thought.id, value: route.effort })
+        if (res.configOptions) {
+          configOptions = res.configOptions
+          if (findCurrentOption(configOptions, 'thought_level') !== route.effort || (findCurrentOption(configOptions, 'model') ?? target) !== target) {
+            throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select model ${model}`)
+          }
+        }
+      }
+    }
+    if (route && this.isAccountModelKnownUnsupported(accountId, model)) {
+      // A fresh positive invalidates the hint, including an older complete inventory. Do not publish this helper's menu.
+      this.captureCatalogFromSession(setup, { accountId, fromProbe: 'target' })
+    }
+    return { currentModel, configOptions, route }
   }
 
   /**
@@ -1238,44 +1375,24 @@ export class AcpSessionPool extends EventEmitter {
           }
         }
 
-        const { routes } = modelCatalog(res)
-        let currentModel = findCurrentOption(configOptions, 'model') ?? res.models?.currentModelId ?? ''
-        if (requestedModel) {
-          const route = routes.get(requestedModel)
-          const targetModel = route?.value ?? requestedModel
-          if (params.verifySelection && params.effort && (route?.kind === 'legacy' ||
-              (route?.kind === 'config' && route.effort && route.effort !== params.effort))) {
-            throw new Error(`ACP account ${lease.accountId} did not advertise reasoning effort ${params.effort} for ${requestedModel}`)
-          }
-          if (targetModel && targetModel !== currentModel) {
-            if (route?.kind === 'legacy') {
-              await client.request('session/set_model', { sessionId: acpSessionId, modelId: targetModel }, 15_000)
-              currentModel = targetModel
-            } else if (route?.kind === 'config' || values(selectOption(configOptions, 'model')).some(o => o.value === targetModel)) {
-              const mRes = await client.sessionSetConfigOption({
-                sessionId: acpSessionId,
-                configId: selectOption(configOptions, 'model')?.id ?? 'model',
-                value: targetModel,
-              })
-              if (mRes.configOptions) configOptions = mRes.configOptions
-              currentModel = mRes.configOptions ? (findCurrentOption(mRes.configOptions, 'model') ?? targetModel) : targetModel
-            }
-          }
-          if (params.verifySelection && currentModel !== targetModel) {
-            throw new Error(`ACP account ${lease.accountId} did not select model ${requestedModel}`)
-          }
-        }
-
-        const thoughtOpt = selectOption(configOptions, 'thought_level')
-        if (params.verifySelection && params.effort && thoughtOpt?.currentValue !== params.effort &&
-            !values(thoughtOpt).some(e => e.value === params.effort)) {
+        const selection = await this.selectAdvertisedModel(client, res, lease.accountId, requestedModel, configOptions)
+        configOptions = selection.configOptions
+        const { currentModel, route } = selection
+        const fixedEffort = route?.kind === 'config' ? route.effort : undefined
+        if (params.verifySelection && params.effort && (route?.kind === 'legacy' || (fixedEffort && fixedEffort !== params.effort))) {
           throw new Error(`ACP account ${lease.accountId} did not advertise reasoning effort ${params.effort} for ${requestedModel}`)
         }
-        if (thoughtOpt) {
+        const effort = params.effort
+        const thoughtOpt = selectOption(configOptions, 'thought_level')
+        if (!fixedEffort && params.verifySelection && effort && thoughtOpt?.currentValue !== effort &&
+            !values(thoughtOpt).some(e => e.value === effort)) {
+          throw new Error(`ACP account ${lease.accountId} did not advertise reasoning effort ${effort} for ${requestedModel}`)
+        }
+        if (!fixedEffort && thoughtOpt) {
           const availableEfforts = sortedEfforts(values(thoughtOpt).map(o => o.value))
           const targetEffort =
-            params.effort && availableEfforts.includes(params.effort)
-              ? params.effort
+            effort && availableEfforts.includes(effort)
+              ? effort
               : params.preferLowestEffort
                 ? availableEfforts[0]
                 : undefined
@@ -1286,6 +1403,10 @@ export class AcpSessionPool extends EventEmitter {
               value: targetEffort,
             })
             if (eRes.configOptions) configOptions = eRes.configOptions
+            const retained = findCurrentOption(eRes.configOptions ?? [], 'model')
+            if (requestedModel && route?.kind !== 'legacy' && retained && retained !== currentModel) {
+              throw new UnsupportedModelError(lease.accountId, requestedModel, `ACP account ${lease.accountId} did not retain model ${requestedModel}`)
+            }
             if (params.verifySelection && eRes.configOptions && findCurrentOption(configOptions, 'thought_level') !== targetEffort) {
               throw new Error(`ACP account ${lease.accountId} did not select reasoning effort ${targetEffort} for ${requestedModel}`)
             }
@@ -1343,6 +1464,13 @@ export class AcpSessionPool extends EventEmitter {
           this.reportAccountFailure(lease.accountId, usageModel, err)
           throw err
         }
+        if (err instanceof UnsupportedModelError) {
+          triedAccounts.add(lease.accountId)
+          if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
+            continue
+          }
+          throw err
+        }
         if (err instanceof EgressBlockedError) {
           triedAccounts.add(lease.accountId)
           if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
@@ -1383,7 +1511,8 @@ export class AcpSessionPool extends EventEmitter {
     const model = route?.value ?? desired.model
     if (desired.verifySelection && model && model !== session.currentModel && !route &&
         !values(selectOption(session.configOptions, 'model')).some(e => e.value === model)) {
-      throw new Error(`ACP account ${session.accountId} did not advertise model ${desired.model}`)
+      this.recordUnsupportedModel(session.accountId, desired.model!)
+      throw new UnsupportedModelError(session.accountId, desired.model!)
     }
     if (desired.verifySelection && desired.effort && (route?.kind === 'legacy' ||
         (route?.kind === 'config' && route.effort && route.effort !== desired.effort))) {
@@ -1404,7 +1533,13 @@ export class AcpSessionPool extends EventEmitter {
         if (res.configOptions) session.configOptions = res.configOptions
         session.currentModel = res.configOptions ? findCurrentOption(res.configOptions, 'model') ?? model : model
         session.currentEffort = findCurrentOption(res.configOptions ?? [], 'thought_level') ?? ''
-        if (session.currentModel !== model) throw new Error(`agy did not select model ${model}`)
+        if (session.currentModel !== model) {
+          const requested = desired.model ?? model
+          if (!route && !values(selectOption(session.configOptions, 'model')).some(e => e.value === model)) {
+            this.recordUnsupportedModel(session.accountId, requested)
+          }
+          throw new UnsupportedModelError(session.accountId, requested, `agy did not select model ${model}`)
+        }
         if (res.configOptions) {
           // Some peers advertise levels only after switching. Use the new thought selector, never the old model's.
           catalogOptions = modelOption && !selectOption(res.configOptions, 'model')
@@ -1638,7 +1773,7 @@ export class AcpSessionPool extends EventEmitter {
         this.assertAccountEnabled(lease.accountId)
         const live = this.captureCatalogFromSession(res, {
           accountId: lease.accountId, fromProbe: target && !(target.verification && this.accountProvider.getPreferredAccountId?.() === target.accountId) ? 'target' : 'menu',
-          image: initResult.agentCapabilities?.promptCapabilities?.image === true,
+          initResult, image: initResult.agentCapabilities?.promptCapabilities?.image === true,
         })
         this.accountProvider.markAuthVerified?.(lease.accountId)
         return target ? live.models : this.cachedModels
@@ -1679,6 +1814,10 @@ export class AcpSessionPool extends EventEmitter {
     }
     if (!this.opening.has(key) && !this.sessions.has(key) && !this.clients.has(key)) return
     this.opening.get(key)?.abort(reason)
+    this.releaseLiveSession(key, reason)
+  }
+
+  private releaseLiveSession(key: string, reason?: Error): void {
     this.active.get(key)?.controller.abort()
     this.active.get(key)?.settle()
     this.active.delete(key)
@@ -1854,8 +1993,8 @@ export class AcpSessionPool extends EventEmitter {
 
   private captureCatalogFromSession(
     res: Pick<SessionNewResult, 'configOptions' | 'models' | '_meta'>,
-    { accountId, session, fromProbe, image }: {
-      accountId: string; session?: ManagedAcpSession; fromProbe?: 'menu' | 'target'; image?: boolean
+    { accountId, session, fromProbe, image, initResult }: {
+      accountId: string; session?: ManagedAcpSession; fromProbe?: 'menu' | 'target'; image?: boolean; initResult?: InitializeResult
     },
   ): ModelCatalog {
     const snapshot = modelCatalog(res)
@@ -1868,6 +2007,7 @@ export class AcpSessionPool extends EventEmitter {
     const sameMenuAccount = this.catalogAccountId === accountId
     const preferred = this.accountProvider.getPreferredAccountId?.()
     const publishMenu = (!preferred || preferred === accountId) && (menuProbe || (fromProbe !== 'target' && (sameMenuAccount || this.catalogAccountId === undefined)))
+    if (publishMenu && initResult) this.initResult = initResult
     const tier = res._meta?.antigravity?.tier?.name
     if (publishMenu && (tier || !sameMenuAccount)) this.cachedTier = tier ?? null
     if (!snapshot.models.length) return account.catalog
@@ -1878,6 +2018,14 @@ export class AcpSessionPool extends EventEmitter {
     }
     const catalog = mergeModelCatalog(account.catalog, snapshot)
     account.catalog = catalog
+    if (snapshot.complete) {
+      account.complete = true
+      account.unsupportedModels?.clear()
+    } else if (account.unsupportedModels?.size) {
+      for (const m of account.unsupportedModels) {
+        if (catalog.routes.has(m)) account.unsupportedModels.delete(m)
+      }
+    }
     if (!publishMenu) return catalog
     // Merge only with the same account's published menu, never its call catalog:
     // a targeted probe may have replaced that catalog with a narrower snapshot.
@@ -1907,6 +2055,10 @@ export class AcpSessionPool extends EventEmitter {
     if (this.listenerCount('status') === 0) return
     this.emit('status', this.getStatus())
   }
+}
+
+function isNoHealthyAccounts(err: unknown): boolean {
+  return err instanceof Error && /^No healthy accounts available\b/i.test(err.message)
 }
 
 function canReplaceUnrestorableSession(err: unknown): boolean {

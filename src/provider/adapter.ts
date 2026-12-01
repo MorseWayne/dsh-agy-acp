@@ -37,7 +37,7 @@ import {
 import { isQuotaOrRateLimitError, isTosViolationError } from '../runtime/account-pool.ts'
 import { policyKey, SessionPolicyChangedError } from '../runtime/permission-manager.ts'
 import { EgressBlockedError } from '../runtime/egress-guard.ts'
-import { formatCatalogProbeError, type AcpSessionPool, type ManagedAcpSession } from '../runtime/session-pool.ts'
+import { formatCatalogProbeError, UnsupportedModelError, type AcpSessionPool, type ManagedAcpSession } from '../runtime/session-pool.ts'
 import { continuationSource, detectContinuation, type ContinuationMessage } from './continuation.ts'
 import { createPreEditLocator, compactDisplayInput } from './mirror-tool.ts'
 import {
@@ -261,6 +261,13 @@ export class AcpAdapter extends LlmAdapter {
     let lastEgressBlockedError: EgressBlockedError | null = null
     const maxAccounts = this.deps.pool.enabledAccountCount()
     const maxIterations = maxAccounts + 2
+    const retryUnsupported = (err: UnsupportedModelError) => {
+      if (options.signal?.aborted || triedAccounts.has(err.accountId)) return false
+      triedAccounts.add(err.accountId)
+      if (triedAccounts.size >= maxAccounts || this.deps.pool.isStrictModelRoute?.(err.model)) return false
+      this.deps.log?.(`account "${err.accountId}" could not select model "${err.model}", failing over (${triedAccounts.size}/${maxAccounts} tried)`)
+      return true
+    }
 
     for (let iter = 0; iter < maxIterations; iter++) {
       options.signal?.throwIfAborted()
@@ -274,13 +281,15 @@ export class AcpAdapter extends LlmAdapter {
           requestedModel,
           triedAccounts.size > 0 ? triedAccounts : undefined,
           undefined,
-          recoveryPolicy ? { forceNew: true } : undefined,
+          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true },
         ))
       } catch (err) {
+        if (err instanceof UnsupportedModelError && retryUnsupported(err)) continue
         if (err instanceof EgressBlockedError && !options.signal?.aborted) {
           lastEgressBlockedError = err
+          const alreadyTried = triedAccounts.has(err.accountId)
           triedAccounts.add(err.accountId)
-          if (triedAccounts.size < maxAccounts && !this.deps.pool.isStrictModelRoute?.(requestedModel)) {
+          if (!alreadyTried && triedAccounts.size < maxAccounts && !this.deps.pool.isStrictModelRoute?.(requestedModel)) {
             this.deps.log?.(
               `account "${err.accountId}" blocked by local egress geo-fence, failing over (${triedAccounts.size}/${maxAccounts} tried)`,
             )
@@ -333,9 +342,14 @@ export class AcpAdapter extends LlmAdapter {
             continue
           }
         }
+        if (err instanceof UnsupportedModelError) {
+          if (created && this.deps.pool.owns(session)) await this.deps.pool.closeSession(sessionKey)
+          if (retryUnsupported(err)) continue
+        }
         throw err
       }
 
+      session.routingModel = targetModel
       this.deps.pool.notifyStatusChange()
       const baseBlocks = await buildPromptBlocksWithAttachments(messages, created, undefined, session.promptCapabilities, this.deps.readImage, options.signal, this.deps.readFileStream)
       let replacementGuidance: string[] | undefined
@@ -416,6 +430,7 @@ export class AcpAdapter extends LlmAdapter {
       }
       return
     }
+    throw new Error(`ACP exhausted account attempts for model ${requestedModel}`)
   }
 
   private startRecording(

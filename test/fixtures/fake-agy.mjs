@@ -25,6 +25,25 @@ function loadDiskSessions() {
   }
 }
 
+function advertisedModels() {
+  const file = process.env.FAKE_ADVERTISED_MODELS_FILE
+  const custom = file ? readFileSync(file, 'utf8') : process.env.FAKE_ADVERTISED_MODELS
+  return custom?.split(',').map(model => model.trim()).filter(Boolean)
+}
+
+const modelNames = { 'gemini-4-neon': 'Gemini 4 Neon', 'claude-sonnet-5-5': 'Claude Sonnet 5.5' }
+const modelName = model => modelNames[model] ?? model
+
+function legacyModels(advertised) {
+  const models = advertised ?? ['gemini-4-neon']
+  return {
+    currentModelId: `${models[0]}-medium`,
+    availableModels: models.flatMap(model => ['Low', 'Medium', 'High'].map(effort => ({
+      modelId: `${model}-${effort.toLowerCase()}`, name: `${modelName(model)} ${effort}`,
+    }))),
+  }
+}
+
 function saveDiskSession(sessionId, sess) {
   const file = process.env.FAKE_SESSION_STORE_FILE
   if (!file) return
@@ -143,16 +162,15 @@ async function handleRequest(id, method, params) {
     const catalogProbe = process.argv.includes('--test-catalog-probe')
     const sessionId = catalogProbe ? 'catalog-probe' : `sess_${nextSessionSeq++}`
     const systemAppend = params?._meta?.antigravity?.systemPrompt?.append ?? null
+    const customModels = advertisedModels()
+    const advertised = customModels ?? ['gemini-4-neon', 'claude-sonnet-5-5']
     const configOptions = [
       {
         id: 'model',
         name: 'Model',
         type: 'select',
-        currentValue: 'gemini-4-neon',
-        options: [
-          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-          { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
-        ],
+        currentValue: advertised[0],
+        options: advertised.map(value => ({ value, name: modelName(value) })),
       },
       {
         id: 'thought_level',
@@ -186,14 +204,7 @@ async function handleRequest(id, method, params) {
       result: {
         sessionId,
         configOptions,
-        models: {
-          currentModelId: 'gemini-4-neon-medium',
-          availableModels: [
-            { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon Low' },
-            { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon Medium' },
-            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon High' },
-          ],
-        },
+        models: legacyModels(customModels),
         _meta: { antigravity: { tier: { name: 'Test Tier', id: 'test' } } },
       },
     })
@@ -245,14 +256,7 @@ async function handleRequest(id, method, params) {
       result: {
         sessionId,
         configOptions: restored.configOptions,
-        models: {
-          currentModelId: 'gemini-4-neon-medium',
-          availableModels: [
-            { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon Low' },
-            { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon Medium' },
-            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon High' },
-          ],
-        },
+        models: legacyModels(advertisedModels()),
         _meta: { antigravity: { tier: { name: 'Test Tier', id: 'test' } } },
       },
     })
@@ -275,6 +279,12 @@ async function handleRequest(id, method, params) {
     }
     const sess = sessions.get(params?.sessionId)
     if (sess) {
+      const ignoredModelSet = process.env.FAKE_IGNORE_MODEL_SET_ONCE_FILE
+      if (params.configId === 'model' && ignoredModelSet && !existsSync(ignoredModelSet)) {
+        writeFileSync(ignoredModelSet, params.value)
+        send({ jsonrpc: '2.0', id, result: { configOptions: sess.configOptions } })
+        return
+      }
       for (const opt of sess.configOptions) {
         if (opt.id === params.configId) {
           opt.currentValue = params.value
@@ -1070,9 +1080,11 @@ async function handleRequest(id, method, params) {
 
     // Default multi-turn echo
     const acctPrefix = process.env.FAKE_ACCOUNT_TAG ? `<${process.env.FAKE_ACCOUNT_TAG}> ` : ''
+    const modelPrefix = process.env.FAKE_ECHO_MODEL === '1'
+      ? `model=${sess.configOptions?.find(opt => opt.id === 'model')?.currentValue} ` : ''
     sendUpdate(sessionId, {
       sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: `${acctPrefix}[${sessionId}#${sess.turns}] ${promptText}` },
+      content: { type: 'text', text: `${acctPrefix}[${sessionId}#${sess.turns}] ${modelPrefix}${promptText}` },
     })
     send({
       jsonrpc: '2.0',
