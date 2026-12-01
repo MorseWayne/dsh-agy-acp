@@ -5,7 +5,7 @@ import test from 'node:test'
 import { resolveConfig } from '../src/common/config.ts'
 import { PROVIDER_ID, type StatusSnapshot } from '../src/common/types.ts'
 import type { AcpSessionPool } from '../src/runtime/session-pool.ts'
-import { registerAcpRoutes, type ConnectionLike, type ExactRouteSpec } from '../src/transport/sse.ts'
+import { registerAcpRoutes, type ExactRouteSpec } from '../src/transport/sse.ts'
 
 function createFakePool() {
   let mutations = 0
@@ -62,6 +62,7 @@ async function dispatchRoute(
   url: string,
   headers: IncomingMessage['headers'] = {},
   body?: string,
+  kind: string | null = 'owner',
 ) {
   const pathname = new URL(url, 'http://127.0.0.1').pathname
   const handler = routes.get(pathname)
@@ -91,7 +92,7 @@ async function dispatchRoute(
     },
   } as unknown as ServerResponse
 
-  const pending = Promise.resolve(handler(req, res))
+  const pending = Promise.resolve(handler(req, res, kind ? { principal: { kind } } : undefined))
   if (body !== undefined) {
     req.emit('data', Buffer.from(body, 'utf8'))
   }
@@ -146,25 +147,17 @@ test('retired terminal keys are refused; personal login retains versioned submis
   assert.deepEqual(calls,[['private',2],'private'])
 })
 
-test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on every GET, SSE, and POST route', async () => {
+test('registerAcpRoutes requires authenticated DSH owner admission on every GET, SSE, and POST route', async () => {
   const routes = new Map<string, ExactRouteSpec['handler']>()
   const webServer = {
     register(route: ExactRouteSpec) {
+      assert.equal(route.auth, 'required')
       routes.set(route.path, route.handler)
       return () => routes.delete(route.path)
     },
   }
-  let verdict: 401 | 403 | undefined = 403
-  const seenHeaders: Array<IncomingMessage['headers']> = []
-  const connection: ConnectionLike = {
-    requestRejection(req) {
-      seenHeaders.push(req.headers)
-      return verdict
-    },
-  }
-
   const { pool, getMutations } = createFakePool()
-  const dispose = registerAcpRoutes(webServer, pool, { connection })
+  const dispose = registerAcpRoutes(webServer, pool)
 
   const allRoutes: Array<[string, string, string?]> = [
     ['GET', '/plugins/agy-acp/status'],
@@ -183,7 +176,6 @@ test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on ev
 
   try {
     // 1. Cross-origin / untrusted Host rejected with 403 before touching pool or SSE listeners
-    verdict = 403
     for (const [method, url, body] of allRoutes) {
       const res = await dispatchRoute(
         routes,
@@ -194,6 +186,7 @@ test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on ev
           ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
         },
         body,
+        'guest',
       )
       assert.equal(res.statusCode, 403, `${method} ${url}`)
       assert.equal(res.headers['cache-control'], 'no-store')
@@ -202,7 +195,6 @@ test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on ev
     assert.equal(pool.listenerCount('status'), 0)
 
     // 2. Unauthenticated browser request rejected with 401
-    verdict = 401
     for (const [method, url, body] of allRoutes) {
       const res = await dispatchRoute(
         routes,
@@ -210,15 +202,14 @@ test('registerAcpRoutes enforces DSH connection.requestRejection (401/403) on ev
         url,
         body !== undefined ? { 'content-type': 'application/json' } : {},
         body,
+        null,
       )
       assert.equal(res.statusCode, 401, `${method} ${url}`)
     }
     assert.equal(getMutations(), 0)
     assert.equal(pool.listenerCount('status'), 0)
-    assert.equal(seenHeaders.length, allRoutes.length * 2)
 
     // 3. Trusted & authenticated request succeeds with Cache-Control: no-store
-    verdict = undefined
     const statusOk = await dispatchRoute(routes, 'GET', '/plugins/agy-acp/status', { host: '127.0.0.1:3000' })
     assert.equal(statusOk.statusCode, 200)
     assert.equal(statusOk.headers['cache-control'], 'no-store')

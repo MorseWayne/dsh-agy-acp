@@ -1,3 +1,4 @@
+import { fixtureUser } from './fixtures/messages.ts'
 import { fakeHost } from './fixtures/session-policy.ts'
 import assert from 'node:assert/strict'
 import { chmodSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -172,7 +173,7 @@ test('AcpAdapter.stream() automatically fails over to secondary account on 429 q
     for await (const c of adapter.stream({
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello failover' }] } as Message],
+      messages: [fixtureUser('hello failover')],
       sessionId: 'dsh-failover-conv',
     } as unknown as GenerateOptions)) {
       chunks.push(c)
@@ -261,7 +262,7 @@ test('TOS_VIOLATION takes precedence over quota/429, quarantines account, and ha
     for await (const c of adapter.stream({
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'trigger tos' }] } as Message],
+      messages: [fixtureUser('trigger tos')],
       sessionId: 'dsh-tos-conv',
     } as unknown as GenerateOptions)) {
       chunks.push(c)

@@ -12,11 +12,10 @@ export interface PromptMessage {
   readonly content: readonly HostBlock[]
 }
 
-// The pinned dev peer predates FileBlock. This structural bridge matches the
-// installed DSH FileAttachmentRef exactly at the fields this adapter consumes.
 interface HostFileBlock { type: 'file'; attachment: { attachmentId: string; name: string; bytes: number } }
-type HostImageBlock = Extract<ContentBlock, { type: 'image' }> & { offloaded?: true }
-type HostBlock = ContentBlock | HostFileBlock
+type HostImageBlock = Extract<ContentBlock, { type: 'image' }>
+// Older saved conversations can contain tool receipts inside user messages.
+type HostBlock = ContentBlock | HostFileBlock | { type: 'tool-result'; content: readonly HostBlock[]; toolCallId?: unknown; isError?: boolean }
 type FileRef = HostFileBlock['attachment']
 export type ReadPromptFile = (ref: FileRef, signal?: AbortSignal) => AsyncIterable<Uint8Array>
 type ImageRef = HostImageBlock['attachment']

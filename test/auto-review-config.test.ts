@@ -137,7 +137,7 @@ test('AcpAdapter.stream applies autoReviewModel/autoReviewEffort and auto-lowers
       model: 'gemini-4-neon',
       purpose: 'auto-review',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'review' }] }],
-    } as unknown as GenerateOptions),
+    } as unknown as GenerateOptions<string>),
   )
   assert.equal(calls.length, 1)
   assert.equal(calls[0]!.model, 'gemini-4-neon')
@@ -157,7 +157,7 @@ test('AcpAdapter.stream applies autoReviewModel/autoReviewEffort and auto-lowers
       model: 'gemini-4-neon',
       purpose: 'auto-review',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'review' }] }],
-    } as unknown as GenerateOptions),
+    } as unknown as GenerateOptions<string>),
   )
   assert.equal(calls.length, 2)
   assert.equal(calls[1]!.model, 'gemini-3-flash')
@@ -171,7 +171,7 @@ test('AcpAdapter.stream applies autoReviewModel/autoReviewEffort and auto-lowers
       model: 'gemini-4-neon',
       purpose: 'session-title',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'title' }] }],
-    } as unknown as GenerateOptions),
+    } as unknown as GenerateOptions<string>),
   )
   assert.equal(calls.length, 3)
   assert.equal(calls[2]!.model, 'gemini-4-neon')
@@ -255,7 +255,7 @@ test('HTTP routes serve /plugins/agy-acp/review-models and enforce cross-field e
       writeHead(code: number) { statusCode = code; return this },
       end(chunk?: string) { if (chunk) payload += chunk; return this },
     } as unknown as ServerResponse
-    const p = Promise.resolve(handler(req, res))
+    const p = Promise.resolve(handler(req, res, { principal: { kind: 'owner' } }))
     if (body !== undefined) {
       req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'))
     }

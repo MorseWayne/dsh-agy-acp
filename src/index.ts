@@ -52,21 +52,28 @@ import { SessionPolicyChangedError } from './runtime/permission-manager.ts'
 import { SessionIndex } from './runtime/session-index.ts'
 import { AcpSessionPool } from './runtime/session-pool.ts'
 import { UsageStore } from './runtime/usage-store.ts'
-import { ENTERPRISE_WEB_LOGIN_DISABLED, registerAcpRoutes, type ConnectionLike, type WebServerLike } from './transport/sse.ts'
+import { ENTERPRISE_WEB_LOGIN_DISABLED, registerAcpRoutes, type WebServerLike } from './transport/sse.ts'
 
 export const name = '@morsewayne/dsh-agy-acp'
 export const inject = ['llm', 'commands', 'agents', 'permissionPresets', 'approval', 'sandboxPolicy', 'sandbox']
 
+interface HostToolSchema {
+  name: string
+  description?: string
+  parameters?: Record<string, unknown>
+}
+
 interface DshToolsServiceLike {
   register(t: unknown): (() => void) | void
-  schemas?(agent?: SessionAgent): Array<{ name: string; description?: string; parameters?: Record<string, unknown> }>
+  get(name: string, agent: SessionAgent): HostToolSchema | undefined
+  getAll(agent?: SessionAgent): readonly HostToolSchema[]
 }
 
 interface DshLlmServiceLike {
   registerAdapter(providers: string[], a: unknown): unknown
   listProviders?(): LlmProviderInfo[]
   listModels?(provider: string): Promise<LlmModelInfo[]>
-  stream?(options: GenerateOptions): AsyncIterable<StreamChunk>
+  stream?(options: GenerateOptions<string>): AsyncIterable<StreamChunk>
 }
 
 // The manual-login verifier runs in an empty cwd; pin the executable selected by the host.
@@ -160,32 +167,29 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   }
 
   let cachedMcpToolCatalog: McpToolCatalogSnapshot | null = null
-  let cachedMcpToolCatalogPolicyKey = ''
+  let effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
 
   function invalidateMcpToolCatalog(): void {
     cachedMcpToolCatalog = null
-    cachedMcpToolCatalogPolicyKey = ''
   }
 
   function collectMcpToolCatalog(): McpToolCatalogSnapshot {
-    const policyKey = `${cfg.mcpExposeOverlappingTools ? '1' : '0'}:${JSON.stringify(cfg.mcpToolPolicy ?? null)}`
     if (
       cachedMcpToolCatalog &&
-      cachedMcpToolCatalogPolicyKey === policyKey &&
       (cachedMcpToolCatalog.source === 'live' || bridges.size === 0)
     ) {
       return cachedMcpToolCatalog
     }
 
     const rawSchemas: Array<{ name: string; description?: string; parameters?: Record<string, unknown> }> = []
-    if (bridgeTools?.schemas) {
+    if (bridgeTools?.getAll) {
       try {
-        rawSchemas.push(...bridgeTools.schemas())
+        rawSchemas.push(...bridgeTools.getAll())
       } catch {
         // Fallback: if the host requires a scope, try any active bridge session owner.
         for (const key of bridges.keys()) {
           try {
-            rawSchemas.push(...bridgeTools.schemas(permissions.agent(key)))
+            rawSchemas.push(...bridgeTools.getAll(permissions.agent(key)))
             break
           } catch {
             // try next session
@@ -194,7 +198,6 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       }
     }
 
-    const effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
     const entries: McpToolCatalogEntry[] = []
     let eagerCount = 0
     let lazyCount = 0
@@ -248,7 +251,6 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       source: entries.length > 0 ? 'live' : 'empty',
     }
     cachedMcpToolCatalog = snapshot
-    cachedMcpToolCatalogPolicyKey = policyKey
     return snapshot
   }
 
@@ -361,6 +363,8 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       const prevRoot = cfg.workspaceRoot
       const prevGeo = cfg.geoFenceMode
       cfg = resolveConfig({ ...baseCfg, ...persisted })
+      effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
+      invalidateMcpToolCatalog()
       multiAccountPool.setModelRouting(cfg.modelAccountRouting)
       if (!cfg.mcpBridge) for (const key of bridges.keys()) releaseBridge(key)
       if (
@@ -378,6 +382,8 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       const prevRoot = cfg.workspaceRoot
       const prevGeo = cfg.geoFenceMode
       cfg = { ...baseCfg }
+      effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
+      invalidateMcpToolCatalog()
       multiAccountPool.setModelRouting(cfg.modelAccountRouting)
       if (!cfg.mcpBridge) for (const key of bridges.keys()) releaseBridge(key)
       if (
@@ -392,26 +398,30 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     onSessionClosed: releaseBridge,
     async getMcpServers(key, opts) {
       const tools = bridgeTools
-      if (!cfg.mcpBridge || !tools?.schemas) return []
+      if (!cfg.mcpBridge || !tools?.getAll) return []
       const owner = permissions.agent(key)
       const authority = (): AbortSignal => {
         const signal = pool.activeSignal(key)
         if (!signal || !cfg.mcpBridge || bridges.get(key) !== bridge || bridgeTools !== tools) throw new Error('Inactive ACP tool bridge')
         return signal
       }
+      const ptcSchema = (name: string): HostToolSchema => ({
+        name,
+        description: `Use the arguments declared for ${name} in the host TypeScript ToolArgsMap.`,
+        parameters: { type: 'object', additionalProperties: true },
+      })
+      const sessionTools = () => {
+        const entries = tools.getAll(owner)
+        if (entries.length !== 1 || entries[0]?.name !== WRAPPER_TOOL_NAME) return entries
+        const active = runs.getActiveForOwner(key)
+        const bindings = active ? active.ptcBindings : opts?.ptcBindings
+        return Array.from(bindings ?? [], ptcSchema)
+      }
       const bridge = new ReverseMcpBridge({
-        toolPolicy: resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools),
-        listTools: () => tools.schemas!(owner).map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
+        toolPolicy: () => effectivePolicy,
+        listTools: () => sessionTools().map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
         callTool: async (name, args, signal) => {
           const turn = authority()
-          const schema = tools.schemas!(owner).find(t => t.name === name)
-          if (!schema) throw new Error('Tool not available to this DSH session')
-          // agy may add its display-only summary even for strict tools which do not declare it.
-          if (Object.hasOwn(args, 'toolSummary') && !Object.hasOwn(schema.parameters?.properties ?? {}, 'toolSummary')) {
-            const { toolSummary: _, ...actualArgs } = args
-            args = actualArgs
-          }
-          const combinedSignal = AbortSignal.any([signal, turn])
           const activeRec = runs.getActiveForOwner(key)
           if (!activeRec) {
             throw new Error('No active ACP turn for delegated MCP call')
@@ -422,6 +432,18 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
               isError: true,
             }
           }
+          // Native and PTC dispatch both recheck the scoped root at call time.
+          // PTC bindings belong to this model step, not the initial MCP handshake.
+          const bindings = activeRec.ptcBindings
+          const schema = bindings === undefined ? tools.get(name, owner)
+            : bindings.has(name) && tools.get(WRAPPER_TOOL_NAME, owner) ? ptcSchema(name) : undefined
+          if (!schema) throw new Error('Tool not available to this DSH session')
+          // agy may add its display-only summary even for strict tools which do not declare it.
+          if (Object.hasOwn(args, 'toolSummary') && !Object.hasOwn(schema.parameters?.properties ?? {}, 'toolSummary')) {
+            const { toolSummary: _, ...actualArgs } = args
+            args = actualArgs
+          }
+          const combinedSignal = AbortSignal.any([signal, turn])
           const resumeTimer = pool.pauseTurnTimer(key)
           try {
             return await activeRec.enqueueMcpCall(name, args, combinedSignal)
@@ -498,30 +520,13 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     getConfig: () => cfg,
     pool,
     runs,
-    canUseMirrorTool: (sessionKey) => {
-      if (!bridgeTools?.schemas) return false
-      try {
-        return bridgeTools.schemas(permissions.agent(sessionKey)).some(t => t.name === MIRROR_TOOL_NAME)
-      } catch {
-        return false
-      }
-    },
-    listSessionTools: (sessionKey) => {
-      if (!bridgeTools?.schemas) return []
-      try {
-        return bridgeTools.schemas(permissions.agent(sessionKey)).map(t => ({ name: t.name, description: t.description }))
-      } catch {
-        return []
-      }
-    },
     log,
   })
 
   // Plugin status SSE and the host model menu are separate subscriptions.
   // Publish only changed/recovered catalogs, after the cache is ready for re-entry.
   const notifyHostModels = (): void => {
-    // The running host declares this event; the oldest supported peer typings do not.
-    ;(ctx.emit as (event: 'llm/models-updated', provider: string) => void)('llm/models-updated', PROVIDER_ID)
+    ctx.emit('llm/models-updated', PROVIDER_ID)
   }
   pool.on('models-updated', notifyHostModels)
 
@@ -533,7 +538,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       if (typeof llm.stream === 'function') {
         ctx.on(
           'llm/stream' as never,
-          ((options: GenerateOptions, next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> => {
+          ((options: GenerateOptions<string>, next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> => {
             const redirected = resolveAutoReviewRedirectOptions(options, cfg)
             if (redirected) {
               return llm.stream!(redirected)
@@ -624,13 +629,11 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     },
   })
 
-  // 4. Register HTTP + SSE endpoints for browser client behind DSH connection trust & auth fence
-  ctx.inject(['webServer', 'connection'], (sub) => {
+  // 4. Register HTTP + SSE endpoints for browser client with DSH owner admission
+  ctx.inject(['webServer'], (sub) => {
     const webServer = sub.get('webServer') as WebServerLike | undefined
-    const connection = sub.get('connection') as ConnectionLike | undefined
-    if (!webServer || !connection || typeof connection.requestRejection !== 'function') return
+    if (!webServer?.register) return
     return registerAcpRoutes(webServer, pool, {
-      connection,
       listReviewModels: async (provider: string) => {
         const providers = listReviewProviders()
         if (!providers.some(p => p.id === provider)) return null

@@ -1,3 +1,4 @@
+import { fixtureSession } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -5,7 +6,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { AcpClient } from '../src/acp/client.ts'
 import type { AcpConfigOption, SessionNewResult } from '../src/acp/protocol.ts'
 import { resolveConfig } from '../src/common/config.ts'
@@ -309,7 +310,7 @@ test('prepared calls probe the strict target and never apply another account’s
   const unknownFamily = await adapter.prepareCall(PROVIDER_ID, 'gpt-oss-120b-medium')
   assert.equal(unknownFamily.model.context, undefined)
   let response = ''
-  for await (const chunk of automatic.stream({ provider: PROVIDER_ID, model: neon, sessionId: 'actual',
+  for await (const chunk of automatic.stream({ provider: PROVIDER_ID, model: neon, sessionId: fixtureSession('actual'),
     reasoningEffort: ReasoningEffortId('high'), messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
   } as GenerateOptions)) {
     if (chunk.type === 'text-delta') response += chunk.text
@@ -506,7 +507,7 @@ test('automatic dispatch chooses model plus effort for chat and auxiliary, and s
   const turn = async (effort: string) => {
     const prepared = await adapter.prepareCall(PROVIDER_ID, neon)
     let text = ''
-    for await (const chunk of prepared.stream({ provider: PROVIDER_ID, model: neon, sessionId: 'dispatch-chat',
+    for await (const chunk of prepared.stream({ provider: PROVIDER_ID, model: neon, sessionId: fixtureSession('dispatch-chat'),
       reasoningEffort: ReasoningEffortId(effort), messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
     } as GenerateOptions)) if (chunk.type === 'text-delta') text += chunk.text
     return text

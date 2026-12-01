@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { Message } from '@deepseek-ai/dsh-llm'
 import { validateJsonSchemaValue, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { resolveConfig } from '../src/common/config.ts'
 import { isGeoUnsupportedError, isUnsupportedGeoCountry, maskIpAddress, normalizeGeoCountryCode } from '../src/common/geo.ts'
@@ -34,10 +33,10 @@ test('encodeMirrorCallId / decodeMirrorCallId round-trip', () => {
 })
 
 test('buildPromptBlocks sends digest only on first turn and trailing user text on follow-ups', () => {
-  const messages: Message[] = [
-    { role: 'user', content: [{ type: 'text', text: 'first question' }] } as Message,
-    { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } as Message,
-    { role: 'user', content: [{ type: 'text', text: 'second question' }] } as Message,
+  const messages: PromptMessage[] = [
+    { role: 'user', content: [{ type: 'text', text: 'first question' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second question' }] },
   ]
 
   const first = buildPromptBlocks(messages, true)

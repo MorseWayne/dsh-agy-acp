@@ -47,7 +47,7 @@ test('enterprise web starts are refused without side effects; manual refresh ver
   store.setPreferredAccount(original.id)
   const routes = new Map<string, ExactRouteSpec['handler']>()
   const services = new Map<string, unknown>([
-    ['connection', {requestRejection: () => undefined}], ['webServer', {register: (s: ExactRouteSpec) => {routes.set(s.path,s.handler)}}],
+    ['webServer', {register: (s: ExactRouteSpec) => {routes.set(s.path,s.handler)}}],
   ])
   const host = {
     get:(id: string) => services.get(id),
@@ -68,7 +68,7 @@ test('enterprise web starts are refused without side effects; manual refresh ver
     const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]),{method:'POST', url:path, headers:{'content-type':'application/json'}})
     let code = 0, reply!: { status: StatusSnapshot; accountId: string; error: string }
     const res = {writeHead(n:number) {code=n;return this},end(data:string) {reply=JSON.parse(data)}}
-    await routes.get(path)!(req as unknown as IncomingMessage,res as unknown as ServerResponse)
+    await routes.get(path)!(req as unknown as IncomingMessage,res as unknown as ServerResponse, { principal: { kind: 'owner' } })
     return {code,...reply}
   }
   const proxyUrl = 'http://proxy.test:8080'

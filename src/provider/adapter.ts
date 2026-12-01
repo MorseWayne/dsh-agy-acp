@@ -1,6 +1,8 @@
 import {
   LlmAdapter,
   LlmError,
+  ReasoningEffortId,
+  type ToolCallId,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -8,7 +10,6 @@ import {
   type StreamChunk,
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import { ReasoningEffortId, type ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import { AcpProcessExitError, AcpRpcError, AcpTimeoutError, type AcpClient } from '../acp/client.ts'
 import type { AcpToolCallUpdate, PromptContentBlock } from '../acp/protocol.ts'
 import {
@@ -65,19 +66,15 @@ export interface AcpAdapterDeps {
   getConfig: () => PluginConfig
   pool: AcpSessionPool
   runs: AcpRunStore
-  /** Returns whether `agy_acp_tool` is visible to `sessionKey` (used in PTC mode where `options.tools` only lists `run_code`). */
-  canUseMirrorTool?: (sessionKey: string) => boolean
-  /** Returns DSH host tools visible to `sessionKey` (used to build on-demand catalogs and replacement guidance in Code Mode). */
-  listSessionTools?: (sessionKey: string) => Array<{ name: string; description?: string }>
   readImage?: ReadPromptImage
   readFileStream?: ReadPromptFile
   log?: (msg: string) => void
 }
 
 export function resolveAutoReviewRedirectOptions(
-  options: GenerateOptions,
+  options: GenerateOptions<string>,
   cfg: Pick<PluginConfig, 'enabled' | 'autoReviewProvider' | 'autoReviewModel' | 'autoReviewEffort'>,
-): GenerateOptions | null {
+): GenerateOptions<string> | null {
   const purpose: string | undefined = options.purpose
   if (!cfg.enabled || options.provider !== PROVIDER_ID || purpose !== 'auto-review') {
     return null
@@ -94,6 +91,25 @@ export function resolveAutoReviewRedirectOptions(
     model: reviewModel,
     ...(reviewEffort ? { reasoningEffort: ReasoningEffortId(reviewEffort) } : {}),
   }
+}
+
+// A PTC root exposes only run_code. The host attributes the step's generated
+// ToolArgsMap to tools:sdk in the leading system message.
+function ptcBindingNames(messages: GenerateOptions['messages']): ReadonlySet<string> {
+  const head = messages[0]
+  if (head?.role !== 'system' || head.source?.kind !== 'system-prompt') return new Set()
+  const sdk = head.source.sections?.find(section => section.name === 'tools:sdk')
+  if (sdk?.state !== 'active') return new Set()
+  const block = head.content[sdk.contentIndex]
+  if (block?.type !== 'text') return new Set()
+  const members = /^interface ToolArgsMap \{\n([\s\S]*?)^\}$/mu.exec(block.text)?.[1] ?? ''
+  // Reverse MCP accepts ASCII tool identifiers. Match top-level members only.
+  return new Set(Array.from(members.matchAll(/^ {2}(?:([a-zA-Z_][\w]*)|"([a-zA-Z0-9_.:-]+)")\??: /gmu),
+    match => match[1] ?? match[2]!))
+}
+
+function acpError(message: string, code: string): LlmError {
+  return LlmError.fromFailure({ message, code })
 }
 
 export class AcpAdapter extends LlmAdapter {
@@ -169,7 +185,7 @@ export class AcpAdapter extends LlmAdapter {
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<{
     model: LlmResolvedModelInfo
-    stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+    stream(options: GenerateOptions<string>): AsyncIterable<StreamChunk>
   }> {
     const selected = await this.deps.pool.resolveCallModelCapabilities(model, signal).catch((err: unknown) => {
       signal?.throwIfAborted()
@@ -195,10 +211,10 @@ export class AcpAdapter extends LlmAdapter {
     }
   }
 
-  override async *stream(options: GenerateOptions, verifySelection = false): AsyncIterable<StreamChunk> {
+  override async *stream(options: GenerateOptions<string>, verifySelection = false): AsyncIterable<StreamChunk> {
     const cfg = this.deps.getConfig()
     if (!cfg.enabled) {
-      throw new LlmError('dsh-agy-acp is disabled by config', 'PROVIDER_DISABLED')
+      throw acpError('dsh-agy-acp is disabled by config', 'PROVIDER_DISABLED')
     }
 
     if (options.purpose) {
@@ -216,17 +232,16 @@ export class AcpAdapter extends LlmAdapter {
     const hasMirrorTool = Boolean(options.tools?.some((t) => t.name === MIRROR_TOOL_NAME))
     const runCodeTool = options.tools?.find((t) => t.name === WRAPPER_TOOL_NAME)
     const isCodeMode = Boolean(runCodeTool) && !hasMirrorTool
-    const isPythonCodeMode =
-      isCodeMode && typeof runCodeTool?.description === 'string' && /Execute a Python program/i.test(runCodeTool.description)
+    const bindings = isCodeMode ? ptcBindingNames(options.messages) : undefined
     const availableToolNames = options.tools ? new Set(options.tools.map((t) => t.name)) : null
-    const canMirrorNativeTools = hasMirrorTool || (isCodeMode && (this.deps.canUseMirrorTool?.(sessionKey) ?? true))
+    const canMirrorNativeTools = hasMirrorTool || bindings?.has(MIRROR_TOOL_NAME) === true
     const canDelegateMcpTools = Boolean(options.tools?.length)
     const driveMode: DriveRecordingMode = {
       canMirrorNativeTools,
       canDelegateMcpTools,
       isCodeMode,
-      isPythonCodeMode,
       availableToolNames,
+      ptcBindings: bindings,
     }
 
     // Only a result for the host step this recording actually emitted can resume it.
@@ -236,6 +251,7 @@ export class AcpAdapter extends LlmAdapter {
     let messages = options.messages as readonly PromptMessage[]
     let recoveryPolicy: string | undefined
     if (rec && continuation) {
+      rec.ptcBindings = bindings
       const lastItemIndex = Math.max(...continuation.toolResults.map(entry => entry.itemIndex))
       const callId = encodeMirrorCallId(rec.id, lastItemIndex)
       const callIndex = options.messages.findLastIndex(m => m.role === 'assistant' &&
@@ -292,7 +308,7 @@ export class AcpAdapter extends LlmAdapter {
           requestedModel,
           triedAccounts.size > 0 ? triedAccounts : undefined,
           undefined,
-          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true, effort: options.reasoningEffort },
+          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true, effort: options.reasoningEffort, ptcBindings: bindings },
         ))
       } catch (err) {
         if (err instanceof UnsupportedModelError && retryUnsupported(err)) continue
@@ -367,12 +383,10 @@ export class AcpAdapter extends LlmAdapter {
       let lazyToolCatalog: string | null = null
       if (session.hasMcpServers) {
         const effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
-        const sessionHostTools = isCodeMode
-          ? (this.deps.listSessionTools?.(sessionKey) ?? [])
+        const sessionHostTools = bindings
+          ? Array.from(bindings, name => ({ name, description: undefined }))
           : (options.tools ?? []).map((t) => ({ name: t.name, description: t.description }))
-        const scopedAvailableNames = isCodeMode
-          ? (sessionHostTools.length > 0 ? new Set(sessionHostTools.map((t) => t.name)) : null)
-          : availableToolNames
+        const scopedAvailableNames = bindings ?? availableToolNames
         replacementGuidance = buildActiveReplacementGuidance(effectivePolicy, scopedAvailableNames)
         const lazyTools = sessionHostTools.filter(
           (t) =>
@@ -463,6 +477,7 @@ export class AcpAdapter extends LlmAdapter {
       )
       const rec = this.deps.runs.create(sessionKey, createPreEditLocator(policy.workspaceRoot))
       this.recordingSessions.set(rec, launch)
+      rec.ptcBindings = mode.ptcBindings
       rec.delegatesMcp = mode.canDelegateMcpTools && Boolean(session.hasMcpServers)
       // Retain the last known occupancy for terminal fallback if no fresh usage_update arrives.
       if (typeof session.contextUsed === 'number') rec.contextUsed = session.contextUsed
@@ -515,7 +530,7 @@ export class AcpAdapter extends LlmAdapter {
           if (hiddenFailure) {
             if (res.usage) this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: false })
             if (hiddenFailure.kind === 'tos') {
-              const tosErr = new LlmError(
+              const tosErr = acpError(
                 `[风控熔断] 账号“${session.accountId}”触发上游服务条款/账号风控限制（TOS_VIOLATION）。已立即本地隔离该账号并中止自动切换备用账号，以防连坐封禁；请排查请求内容与账号状态后在控制台手动解除隔离。`,
                 'ACP_TOS_VIOLATION',
               )
@@ -528,7 +543,7 @@ export class AcpAdapter extends LlmAdapter {
             if (hiddenFailure.kind === 'geo') {
               const snap = this.deps.pool.recordGeoRejection(session.accountId)
               const regionHint = snap.country ? `（当前检测地区：${snap.country}）` : ''
-              const geoErr = new LlmError(
+              const geoErr = acpError(
                 `[地域限制熔断] 上游 Google API 拒绝了当前网络出口地域（400 FAILED_PRECONDITION）${regionHint}。已断开当前代理长连接并在本地立即熔断该账号出口 60 秒以防连续请求触发风控；请切换至 US / JP / SG / TW 等支持区域节点后，在控制台点击「检测出口」恢复。`,
                 'ACP_GEO_UNSUPPORTED',
               )
@@ -541,14 +556,14 @@ export class AcpAdapter extends LlmAdapter {
             if (hiddenFailure.sessionBroken) {
               // Saved thinking signature corrupted: permanently broken native session, evict so next turn rebuilds cleanly.
               this.deps.log?.(`evicting corrupted ACP session "${sessionKey}" (${hiddenFailure.code})`)
-              const err = new LlmError(hiddenFailure.message, hiddenFailure.code)
+              const err = acpError(hiddenFailure.message, hiddenFailure.code)
               this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, err)
               if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
               cleanupTurn()
               rec.fail(err, noAccountFailover)
               return
             }
-            const err = new LlmError(
+            const err = acpError(
               hiddenFailure.kind === 'quota'
                 ? `QUOTA_EXHAUSTED: ${hiddenFailure.message}`
                 : hiddenFailure.message,
@@ -597,14 +612,14 @@ export class AcpAdapter extends LlmAdapter {
           } else if (!(err instanceof AcpProcessExitError) && isInvalidThinkingSignatureError(error)) {
             this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, error)
             evictCorruptedSession = true
-            error = new LlmError(
+            error = acpError(
               'Antigravity 历史会话中的 thinking 签名已失效（INVALID_THINKING_SIGNATURE），已自动重置原生会话，下条消息将携带摘要重建新会话。',
               'INVALID_THINKING_SIGNATURE',
             )
           } else if (!(err instanceof AcpProcessExitError) && isTosViolationError(error)) {
             this.deps.pool.reportAccountFailure(session.accountId, targetModel, error)
             forceInvalidate = true
-            error = new LlmError(
+            error = acpError(
               `[风控熔断] 账号“${session.accountId}”触发上游服务条款/账号风控限制（TOS_VIOLATION）。已立即本地隔离该账号并中止自动切换备用账号，以防连坐封禁；请排查请求内容与账号状态后在控制台手动解除隔离。`,
               'ACP_TOS_VIOLATION',
             )
@@ -613,7 +628,7 @@ export class AcpAdapter extends LlmAdapter {
             this.deps.pool.reportAccountFailure(session.accountId, targetModel, error)
             forceInvalidate = true
             const regionHint = snap.country ? `（当前检测地区：${snap.country}）` : ''
-            error = new LlmError(
+            error = acpError(
               `[地域限制熔断] 上游 Google API 拒绝了当前网络出口地域（400 FAILED_PRECONDITION）${regionHint}。已断开当前代理长连接并在本地立即熔断该账号出口 60 秒以防连续请求触发风控；请切换至 US / JP / SG / TW 等支持区域节点后，在控制台点击「检测出口」恢复。`,
               'ACP_GEO_UNSUPPORTED',
             )
@@ -667,7 +682,7 @@ export class AcpAdapter extends LlmAdapter {
     }
   }
 
-  private async *streamAuxiliary(options: GenerateOptions, verifySelection: boolean): AsyncIterable<StreamChunk> {
+  private async *streamAuxiliary(options: GenerateOptions<string>, verifySelection: boolean): AsyncIterable<StreamChunk> {
     if (options.signal?.aborted) {
       yield {
         type: 'finish',
@@ -715,12 +730,12 @@ export class AcpAdapter extends LlmAdapter {
       .catch((err: unknown) => {
         let error = err instanceof Error ? err : new Error(String(err))
         if (isTosViolationError(error)) {
-          error = new LlmError(
+          error = acpError(
             '[风控熔断] 账号触发上游服务条款/账号风控限制（TOS_VIOLATION）。已本地隔离该账号并中止自动切号；请核查账号状态后手动解除隔离。',
             'ACP_TOS_VIOLATION',
           )
         } else if (isGeoUnsupportedError(error)) {
-          error = new LlmError(
+          error = acpError(
             '[地域限制熔断] 上游 Google API 拒绝了当前网络出口地域（400 FAILED_PRECONDITION）。已在本地熔断该账号出口 60 秒；请切换至支持区域节点后重试。',
             'ACP_GEO_UNSUPPORTED',
           )
@@ -735,7 +750,7 @@ export class AcpAdapter extends LlmAdapter {
     yield* this.driveRecording(
       rec,
       0,
-      { canMirrorNativeTools: false, canDelegateMcpTools: false, isCodeMode: false, isPythonCodeMode: false, availableToolNames: null },
+      { canMirrorNativeTools: false, canDelegateMcpTools: false, isCodeMode: false, availableToolNames: null },
       options.signal,
     )
   }
@@ -748,7 +763,7 @@ export class AcpAdapter extends LlmAdapter {
     blockStart = 0,
     canRetryExit?: () => boolean,
   ): AsyncGenerator<StreamChunk, number | void> {
-    const { canMirrorNativeTools, canDelegateMcpTools, isCodeMode, isPythonCodeMode, availableToolNames } = mode
+    const { canMirrorNativeTools, canDelegateMcpTools, isCodeMode, availableToolNames } = mode
     let idx = Math.max(startIndex, rec.cursor)
     let blockIdx = blockStart
     let openType: 'text' | 'reasoning' | null = null
@@ -794,9 +809,7 @@ export class AcpAdapter extends LlmAdapter {
 
       const argsJson = isCodeMode
         ? JSON.stringify({
-            code: isPythonCodeMode
-              ? `import json\nawait tools[${JSON.stringify(MIRROR_TOOL_NAME)}](json.loads(${JSON.stringify(JSON.stringify(mirrorPayload))}))`
-              : `await tools[${JSON.stringify(MIRROR_TOOL_NAME)}](${JSON.stringify(mirrorPayload)})`,
+            code: `await tools[${JSON.stringify(MIRROR_TOOL_NAME)}](${JSON.stringify(mirrorPayload)})`,
             description: tc.title ? `Mirror ${tc.title}` : `Mirror ${tc.name ?? 'tool'}`,
           })
         : JSON.stringify(mirrorPayload)
@@ -823,9 +836,7 @@ export class AcpAdapter extends LlmAdapter {
       const toolName = isCodeMode ? WRAPPER_TOOL_NAME : call.name
       const argsJson = isCodeMode
         ? JSON.stringify({
-            code: isPythonCodeMode
-              ? `import json\nreturn await tools[${JSON.stringify(call.name)}](json.loads(${JSON.stringify(JSON.stringify(call.args))}))`
-              : `return await tools[${JSON.stringify(call.name)}](${JSON.stringify(call.args)})`,
+            code: `inspect(await tools[${JSON.stringify(call.name)}](${JSON.stringify(call.args)}))`,
             description: `Call ${call.name}`,
           })
         : JSON.stringify(call.args)
@@ -1035,7 +1046,8 @@ export class AcpAdapter extends LlmAdapter {
           rec.cursor = Math.max(rec.cursor, idx)
           continue
         }
-        if (!isCodeMode && availableToolNames && !availableToolNames.has(call.name)) {
+        const declared = isCodeMode ? mode.ptcBindings : availableToolNames
+        if (declared && !declared.has(call.name)) {
           this.resolveMcpReceipt(rec, call.itemIndex, {
             content: [{ type: 'text', text: `Error: Tool "${call.name}" is not available in this DSH step` }],
             isError: true,
@@ -1284,10 +1296,10 @@ function isToolReadyToEmit(rec: AcpRunRecording, idx: number, tc: MergedToolCall
 }
 
 interface DriveRecordingMode {
+  readonly ptcBindings?: ReadonlySet<string>
   readonly canMirrorNativeTools: boolean
   readonly canDelegateMcpTools: boolean
   readonly isCodeMode: boolean
-  readonly isPythonCodeMode: boolean
   readonly availableToolNames: ReadonlySet<string> | null
 }
 

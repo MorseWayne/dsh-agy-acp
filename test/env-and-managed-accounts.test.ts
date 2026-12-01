@@ -1,3 +1,4 @@
+import { fixtureSession } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -61,7 +62,7 @@ function postJsonTo(routes: ReadonlyMap<string, ExactRouteSpec['handler']>) {
         return res
       },
     } as unknown as ServerResponse
-    await handler(req, res)
+    await handler(req, res, { principal: { kind: 'owner' } })
     return { statusCode, json: JSON.parse(rawBody) as Record<string, unknown> }
   }
 }
@@ -72,7 +73,6 @@ function mountFixturePlugin(cleanups: Array<() => void>, config: Partial<PluginC
   const launchPolicies: string[] = []
   let adapter: AcpAdapter | undefined
   const services = new Map<string, unknown>([
-    ['connection', { requestRejection: () => undefined }],
     ['webServer', { register: (s: ExactRouteSpec) => { routes.set(s.path, s.handler); return () => routes.delete(s.path) } }],
     ['llm', { registerAdapter: (_ids: string[], value: AcpAdapter) => { adapter = value } }],
   ])
@@ -119,7 +119,7 @@ test('plugin HTTP config replaces routes atomically, persists a clear across res
       post: (data: Record<string, unknown>, route = 'config') => post(data, route),
       run: async () => {
         let text = ''
-        for await (const c of adapter.stream({ provider: 'antigravity-acp', sessionId: `chat-${++turn}`, model,
+        for await (const c of adapter.stream({ provider: 'antigravity-acp', sessionId: fixtureSession(`chat-${++turn}`), model,
           messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
         } as GenerateOptions)) if (c.type === 'text-delta') text += c.text
         return text
@@ -534,7 +534,6 @@ test('HTTP routes expose env check/install, managed account CRUD, and login flow
     })
 
     const dispose = registerAcpRoutes(webServer, pool, {
-      connection: { requestRejection: () => undefined },
       addAccount: async (body) => {
         const rec = store.addAccount(body)
         accountPool.syncProfiles(store.buildEffectiveProfiles())
@@ -627,7 +626,6 @@ test('POST accounts/select persists the preference and the scheduler honors it o
       return () => routes.delete(spec.path)
     },
   }, pool, {
-    connection: { requestRejection: () => undefined },
     selectAccount: accountId => {
       store.setPreferredAccount(accountId)
       pool.switchActiveAccount(accountId)

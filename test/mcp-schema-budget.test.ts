@@ -169,3 +169,17 @@ test('ReverseMcpBridge tools/list compacts oversized catalogs and logs compactio
     await bridge.dispose()
   }
 })
+
+test('schema compaction preserves literal constraints, defaults and definition names', () => {
+  const literal = { description: 'literal field '.repeat(60) }
+  const schema = {
+    properties: { payload: { description: 'parameter docs', enum: [literal], const: literal, default: literal, examples: [literal] } },
+    $defs: Object.fromEntries([['__proto__', { description: 'definition docs', type: 'string' }]]),
+  }
+  const result = compactToolsForAgyBudget([{ name: 'fixture', description: '', inputSchema: schema }], 1)
+  assert.deepEqual(result.tools[0]?.inputSchema, {
+    properties: { payload: { enum: [literal], const: literal, default: literal, examples: [literal] } },
+    $defs: Object.fromEntries([['__proto__', { type: 'string' }]]),
+  })
+  assert.equal(schema.properties.payload.description, 'parameter docs')
+})

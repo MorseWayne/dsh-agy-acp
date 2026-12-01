@@ -76,23 +76,26 @@ export function truncateDescriptionText(text: string, maxChars: number): string 
   return `${slice.trimEnd()}…`
 }
 
-function compactSchemaNode(value: unknown, maxDescChars: number, insidePropertiesMap: boolean): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => compactSchemaNode(item, maxDescChars, false))
-  }
-  if (!value || typeof value !== 'object') {
-    return value
-  }
-  const src = value as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  for (const [key, entry] of Object.entries(src)) {
-    if (!insidePropertiesMap && key === 'description' && typeof entry === 'string') {
-      if (maxDescChars > 0) {
-        out[key] = truncateDescriptionText(entry, maxDescChars)
-      }
-      continue
+const SCHEMA_MAPS = new Set(['properties', 'patternProperties', 'definitions', '$defs', 'dependentSchemas', 'dependencies'])
+const SUBSCHEMAS = new Set([
+  'items', 'prefixItems', 'additionalItems', 'contains', 'additionalProperties', 'unevaluatedItems',
+  'unevaluatedProperties', 'propertyNames', 'not', 'if', 'then', 'else', 'allOf', 'anyOf', 'oneOf', 'contentSchema',
+])
+
+function compactSchemaNode(value: unknown, maxDescChars: number): unknown {
+  if (Array.isArray(value)) return value.map(item => compactSchemaNode(item, maxDescChars))
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = { ...value }
+  for (const [key, entry] of Object.entries(out)) {
+    if (key === 'description' && typeof entry === 'string') {
+      if (maxDescChars > 0) out[key] = truncateDescriptionText(entry, maxDescChars)
+      else delete out[key]
+    } else if (SCHEMA_MAPS.has(key) && entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      out[key] = Object.fromEntries(Object.entries(entry).map(([name, schema]) => [name, compactSchemaNode(schema, maxDescChars)]))
+    } else if (SUBSCHEMAS.has(key)) {
+      out[key] = compactSchemaNode(entry, maxDescChars)
     }
-    out[key] = compactSchemaNode(entry, maxDescChars, key === 'properties')
+    // const, enum, default, examples and extension values are data, not subschemas.
   }
   return out
 }
@@ -108,7 +111,7 @@ function applyCaps(
     inputSchema:
       schemaDescCap === null
         ? tool.inputSchema
-        : (compactSchemaNode(tool.inputSchema, schemaDescCap, false) as Record<string, unknown>),
+        : (compactSchemaNode(tool.inputSchema, schemaDescCap) as Record<string, unknown>),
   }))
 }
 

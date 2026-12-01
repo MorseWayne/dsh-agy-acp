@@ -2,6 +2,17 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.0.0] - 2026-12-01
+
+### Compatibility
+- This release targets DSH `0.2.3-alpha.3`. Upgrade the host before installing 2.x. Deployments on older DSH APIs can pin plugin version `1.1.2`.
+- The provider uses the public DSH LLM exports. Console HTTP and SSE routes use WebServer authentication and require the host owner.
+
+### Tool availability and performance
+- Native tool dispatch looks up the requested name in the current Agent's registry. Code Mode uses the bindings declared for the current step and returns nested tool output through `inspect()`.
+- Open reverse MCP bridges pick up tool policy changes for listing, discovery and new calls.
+- Large tool catalogs retain literal constraints, defaults and examples when the bridge shortens schema descriptions.
+
 ## [1.1.2] - 2026-12-01
 
 ### Fixed

@@ -137,6 +137,7 @@ export class AcpRunRecording {
 
   /** True when this recording delegates `dsh-tools` reverse MCP calls as native DSH tool steps. */
   delegatesMcp = false
+  ptcBindings?: ReadonlySet<string>
   /** Monotonic next-to-consume index into `items`, preserved across deferred native tool spans. */
   cursor = 0
 

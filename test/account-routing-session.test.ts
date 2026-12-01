@@ -1,3 +1,4 @@
+import { fixtureSession } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
@@ -21,7 +22,7 @@ const fakeAgy = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url
 const gemini = 'gemini-4-neon'
 const claude = 'claude-sonnet-5-5'
 
-const chatOptions = (model = gemini) => ({ provider: PROVIDER_ID, model, sessionId: 'chat',
+const chatOptions = (model = gemini) => ({ provider: PROVIDER_ID, model, sessionId: fixtureSession('chat'),
   messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
 }) as GenerateOptions
 const streamChat = async (adapter: AcpAdapter) => {
@@ -227,7 +228,7 @@ for (const scenario of ['strict-429', 'strict-geo', 'auto-429', 'auto-tos'] as c
     const logs: string[] = []
     const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg, log: msg => logs.push(msg) })
     const chunks: StreamChunk[] = []
-    for await (const chunk of adapter.stream({ provider: PROVIDER_ID, model: gemini, sessionId: 'chat',
+    for await (const chunk of adapter.stream({ provider: PROVIDER_ID, model: gemini, sessionId: fixtureSession('chat'),
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
     } as GenerateOptions)) chunks.push(chunk)
     const finish = chunks.find(c => c.type === 'finish')
@@ -307,7 +308,7 @@ async function runNeonAuxiliary(pool: AcpSessionPool, verifySelection?: true) {
 }
 
 const routingOptions = (model: string, sessionId: string, text = 'hello') => ({
-  ...chatOptions(model), sessionId, messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+  ...chatOptions(model), sessionId: fixtureSession(sessionId), messages: [{ role: 'user', content: [{ type: 'text', text }] }],
 }) as GenerateOptions
 const limited = { id: 'limited', env: { FAKE_ADVERTISED_MODELS: claude, FAKE_ACCOUNT_TAG: 'limited' } }
 const neonPeer = (id: string) => ({ id, env: { FAKE_ADVERTISED_MODELS: `${claude},${gemini}`, FAKE_ACCOUNT_TAG: id, FAKE_ECHO_MODEL: '1' } })

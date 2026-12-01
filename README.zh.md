@@ -32,7 +32,7 @@
 | **原生对话工具卡片与精准缓存计量** | 注册 DSH 原生 `tool.call.toolview` 渲染器，直接以 `ReadBlock`（可点击文件/行号）、`DiffBlock`（`+N -M` 变更统计）、`TerminalBlock`（清理输出与退出码徽章）、`SearchBlock`、`WebBlock` 与任务清单呈现每一步工具调用（兼容实时与历史回放）；增量尾随 `transcript.jsonl` 精确还原每步缓存命中率与实时上下文占用。 |
 | **纯匿名出口合规硬熔断** | 零第三方 IP 服务依赖，直接通过匿名 Google 端点与 Go `agy` 同源代理路由探测出口；受限地域（如 `HK` / `CN`）在本地 **零发包硬熔断**，漏网 `400` 即时拆旧连并自动切号。 |
 | **多账号配额观测与 TOS 隔离** | 支持 5 小时 / 7 天双窗口配额可视化、可选配额权重调度与 ≤15% 低配额预警；命中 `TOS_VIOLATION` 即刻全模型族隔离并阻断自动故障转移，防止连锁风控。 |
-| **低开销 DSH 原生控制台与安全门禁** | 后端按需监听 + 180ms SSE 合并节流 + 工具目录缓存，所有 HTTP/SSE 路由均经过 DSH `connection.requestRejection` 同源与登录认证校验；前端条件挂载与浅/深色 `--dsw-alias-*` 主题原生融合。 |
+| **低开销 DSH 原生控制台与安全门禁** | 后端按需监听 + 180ms SSE 合并节流 + 工具目录缓存，所有 HTTP/SSE 路由均经过 DSH WebServer 认证与所有者身份校验；前端条件挂载与浅/深色 `--dsw-alias-*` 主题原生融合。 |
 
 ---
 
@@ -89,6 +89,8 @@ src/
 ---
 
 ## 快速开始
+
+本分支适配 DSH **0.2.3-alpha.3**。Code Mode 只公开 `run_code`，桥接器从当前步骤的 `tools:sdk` 段读取可用工具名，参数类型以该段的 TypeScript 声明为准，嵌套调用由 DSH 校验。
 
 ### 环境要求
 - **Node.js `>= 24`**
@@ -165,7 +167,7 @@ npm run build
 
 > **强沙箱与访问门禁不变量**：
 > - 所有受限模式调用（模型目录探测、辅助调用、配额查询、`/agy-acp doctor`）要求宿主 `sandbox.confine` 返回 `enforcement === 'full'`；不满足时直接拒绝启动，绝不无沙箱降级执行。
-> - 所有 `/plugins/agy-acp/*` HTTP 与 SSE 路由均绑定 DSH 宿主 `connection` 服务并在入口强制校验 `connection.requestRejection(req)`（Host/Origin 信任围栏 + 浏览器认证 Cookie），同时要求所有 `POST` 请求使用 `application/json` 且响应声明 `Cache-Control: no-store`。
+> - 所有 `/plugins/agy-acp/*` HTTP 与 SSE 路由均向 DSH WebServer 声明 `auth: required`，并校验已认证访问者的所有者身份，同时要求所有 `POST` 请求使用 `application/json` 且响应声明 `Cache-Control: no-store`。
 
 ---
 

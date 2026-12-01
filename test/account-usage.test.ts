@@ -1,3 +1,4 @@
+import { fixtureSession } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -227,7 +228,7 @@ test('adapter and auxiliary turns attribute completions, no-usage turns, failure
   const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg })
   const chat = async (model: string, text: string) => {
     const chunks: StreamChunk[] = []
-    for await (const chunk of adapter.stream({ provider: PROVIDER_ID, model, sessionId: 'chat',
+    for await (const chunk of adapter.stream({ provider: PROVIDER_ID, model, sessionId: fixtureSession('chat'),
       messages: [{ role: 'user', content: [{ type: 'text', text }] }] } as GenerateOptions)) chunks.push(chunk)
     return chunks.find(c => c.type === 'finish')?.reason.kind
   }
@@ -262,8 +263,7 @@ test('POST usage/reset authenticates and validates before clearing and publishin
   t.after(() => pool.dispose())
   const routes = new Map<string, ExactRouteSpec['handler']>()
   let rejection: 401 | 403 | undefined = 401
-  const dispose = registerAcpRoutes({ register(route) { routes.set(route.path, route.handler) } }, pool,
-    { connection: { requestRejection: () => rejection } })
+  const dispose = registerAcpRoutes({ register(route) { routes.set(route.path, route.handler) } }, pool)
   t.after(dispose)
   const reset = routes.get('/plugins/agy-acp/usage/reset')!
   assert.ok(reset)
@@ -271,7 +271,7 @@ test('POST usage/reset authenticates and validates before clearing and publishin
     const req = Object.assign(new EventEmitter(), { method: 'POST', headers: { 'content-type': type } }) as IncomingMessage
     let code = 0, text = ''
     const res = { writeHead(status: number) { code = status }, end(s: string) { text = s } } as unknown as ServerResponse
-    const pending = reset(req, res)
+    const pending = reset(req, res, rejection === 401 ? undefined : { principal: { kind: rejection ? 'guest' : 'owner' } })
     req.emit('data', Buffer.from(body)); req.emit('end'); await pending
     return { code, json: JSON.parse(text) }
   }

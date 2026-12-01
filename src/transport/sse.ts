@@ -20,11 +20,6 @@ export interface ReviewModelChoice {
   name: string
 }
 
-export interface ConnectionLike {
-  /** DSH browser-trust & authentication fence (Host/Origin + login cookie). */
-  requestRejection(request: { readonly headers: IncomingMessage['headers'] }): 401 | 403 | undefined
-}
-
 export const ENTERPRISE_WEB_LOGIN_DISABLED = '企业账号不支持网页登录，请使用宿主终端登录后刷新验证'
 
 interface LoginInput { accountId?:string; authMethod?:AccountAuthMethod; label?:string; proxyUrl?:string; gcpProjectId?:string; gcpLocation?:string }
@@ -41,8 +36,6 @@ function loginInput(body:Record<string,unknown>): LoginInput {
 }
 
 export interface AcpRoutesOptions {
-  /** DSH host connection service guarding every HTTP/SSE route. */
-  connection?: ConnectionLike
   listReviewModels?: (provider: string) => Promise<ReviewModelChoice[] | null>
   /** Coalesce bursty SSE status broadcasts within this window (ms). Defaults to 180ms; 0 disables throttling. */
   sseThrottleMs?: number
@@ -62,19 +55,13 @@ export interface AcpRoutesOptions {
 
 export interface ExactRouteSpec {
   kind: 'exact'
+  auth: 'required'
   path: string
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: { principal: { kind: string }; signal?: AbortSignal }) => void | Promise<void>
 }
 
 export interface WebServerLike {
-  /** Native DSH webServer API. */
-  register?(route: ExactRouteSpec): (() => void) | void
-  /** Legacy / test convenience API. */
-  route?(
-    method: string,
-    path: string,
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
-  ): (() => void) | void
+  register(route: ExactRouteSpec): (() => void) | void
 }
 
 class HttpInputError extends Error {
@@ -233,41 +220,26 @@ export function registerAcpRoutes(
     }
   }
 
-  const checkAccess = (req: IncomingMessage, res: ServerResponse): boolean => {
-    const rejection = opts?.connection?.requestRejection(req)
-    if (rejection === undefined) return true
-    sendJson(res, rejection, {
-      error: rejection === 401 ? '未通过 DSH 访问认证' : '拒绝非同源或不受信任的请求',
-    })
-    return false
-  }
-
   const addRoute = (
     method: string,
     path: string,
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
+    handler: (req: IncomingMessage, res: ServerResponse, signal?: AbortSignal) => void | Promise<void>,
   ): void => {
-    const guarded = (req: IncomingMessage, res: ServerResponse): void | Promise<void> => {
-      if (!checkAccess(req, res)) return
-      if ((req.method ?? 'GET').toUpperCase() !== method.toUpperCase()) {
-        sendJson(res, 405, { error: `Method ${req.method ?? 'UNKNOWN'} not allowed` })
-        return
-      }
-      return handler(req, res)
-    }
-    if (typeof webServer.register === 'function') {
-      const d = webServer.register({
-        kind: 'exact',
-        path,
-        handler: guarded,
-      })
-      if (typeof d === 'function') disposers.push(d)
-      return
-    }
-    if (typeof webServer.route === 'function') {
-      const d = webServer.route(method, path, guarded)
-      if (typeof d === 'function') disposers.push(d)
-    }
+    const dispose = webServer.register({
+      kind: 'exact', path, auth: 'required',
+      handler(req, res, peer) {
+        if (peer?.principal.kind !== 'owner' || peer.signal?.aborted) {
+          sendJson(res, !peer || peer.signal?.aborted ? 401 : 403, { error: '需要 DSH 宿主所有者权限' })
+          return
+        }
+        if ((req.method ?? 'GET').toUpperCase() !== method) {
+          sendJson(res, 405, { error: `Method ${req.method ?? 'UNKNOWN'} not allowed` })
+          return
+        }
+        return handler(req, res, peer.signal)
+      },
+    })
+    if (dispose) disposers.push(dispose)
   }
 
   addRoute('GET', '/plugins/agy-acp/status', (_req, res) => {
@@ -304,7 +276,7 @@ export function registerAcpRoutes(
     }
   })
 
-  addRoute('GET', '/plugins/agy-acp/events', (req, res) => {
+  addRoute('GET', '/plugins/agy-acp/events', (req, res, signal) => {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -325,7 +297,10 @@ export function registerAcpRoutes(
     }, 25_000)
     heartbeat.unref?.()
 
+    const revoke = () => { res.end() }
+    signal?.addEventListener('abort', revoke, { once: true })
     req.on('close', () => {
+      signal?.removeEventListener('abort', revoke)
       clearInterval(heartbeat)
       sseClients.delete(res)
       detachStatusListenerIfIdle()

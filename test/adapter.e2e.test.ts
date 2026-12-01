@@ -1,3 +1,5 @@
+import { createAssistantMessage, createToolResultMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
+import { fixtureUser, fixtureAssistant, fixturePtcSdk, fixtureSession } from './fixtures/messages.ts'
 import { createFixtureAccountProvider, fakeHost, FIXTURE_ACCOUNT_ID } from './fixtures/session-policy.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -8,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpClient } from '../src/acp/client.ts'
 import { resolveConfig } from '../src/common/config.ts'
@@ -72,9 +74,9 @@ test('AcpAdapter.stream() reuses persistent ACP session across multi-turn conver
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello turn 1' }] } as Message],
-        sessionId: 'dsh-conv-1',
-      } as GenerateOptions),
+        messages: [fixtureUser('hello turn 1')],
+        sessionId: fixtureSession('dsh-conv-1'),
+      } as GenerateOptions<string>),
     )
 
     const text1 = turn1
@@ -89,12 +91,12 @@ test('AcpAdapter.stream() reuses persistent ACP session across multi-turn conver
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         messages: [
-          { role: 'user', content: [{ type: 'text', text: 'hello turn 1' }] } as Message,
-          { role: 'assistant', content: [{ type: 'text', text: text1 }] } as Message,
-          { role: 'user', content: [{ type: 'text', text: 'follow up turn 2' }] } as Message,
+          fixtureUser('hello turn 1'),
+          fixtureAssistant(text1),
+          fixtureUser('follow up turn 2'),
         ],
         sessionId: 'dsh-conv-1',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
 
     const text2 = turn2
@@ -122,8 +124,8 @@ test('empty incomplete tool turns surface an error and keep redacted, per-prompt
   t.after(() => pool.dispose())
   const { client, session } = await pool.getOrCreateSession(sessionKey, process.cwd(), model)
   const prompts = t.mock.method(client, 'sessionPrompt')
-  const stream = (text: string) => collectChunks(adapter.stream({ sessionId: sessionKey, model, provider: PROVIDER_ID,
-    messages: [{ role: 'user', content: [{ type: 'text', text }] }] } as GenerateOptions))
+  const stream = (text: string) => collectChunks(adapter.stream({ sessionId: fixtureSession(sessionKey), model, provider: PROVIDER_ID,
+    messages: [{ role: 'user', content: [{ type: 'text', text }] }] } as GenerateOptions<string>))
   const warnings = () => logs.filter(line => line.startsWith('ACP prompt warning ')).map(line => JSON.parse(line.slice('ACP prompt warning '.length)))
   for (const stopReason of ['end_turn', 'stop']) {
     const result = await stream('EMPTY_STOP_DIAGNOSTIC PRIVATE_PROMPT ' + (stopReason === 'stop' ? 'NONSTANDARD_STOP' : ''))
@@ -184,7 +186,7 @@ for (const [stopReason, kind] of [['max_tokens', 'max-tokens'], ['aborted', 'abo
   test(`terminal ACP stop reason without caller cancellation: ${stopReason}`, async t => {
     const { adapter, pool } = createHarness()
     t.after(() => pool.dispose())
-    const options = { provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: 'terminal-plain',
+    const options = { provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: fixtureSession('terminal-plain'),
       messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:plain-${stopReason}` }] }],
     } as GenerateOptions
     const stream = stopReason === 'max_tokens'
@@ -209,8 +211,8 @@ for (const { scenario, text, kind } of [
     const success = t.mock.method(pool, 'reportAccountSuccess')
     const failure = t.mock.method(pool, 'reportAccountFailure')
     const chunks = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
-      sessionId: 'terminal-native', messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${scenario}` }] }],
-    } as GenerateOptions))
+      sessionId: fixtureSession('terminal-native'), messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${scenario}` }] }],
+    } as GenerateOptions<string>))
     assert.equal(chunks.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''), text)
     const finishes = chunks.filter(c => c.type === 'finish')
     assert.deepEqual(finishes.map(c => c.reason.kind), [kind])
@@ -243,7 +245,7 @@ for (const { scenario, kind, code } of [
     const tools = [{ name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }]
     const history: unknown[] = [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${scenario}` }] }]
     const stream = () => collectChunks(adapter.stream({ provider: PROVIDER_ID, model, sessionId, tools,
-      messages: history } as unknown as GenerateOptions))
+      messages: history } as unknown as GenerateOptions<string>))
     runs.beginHostTurn(sessionId, 1)
     const first = await stream()
     assert.equal(first.find(c => c.type === 'finish')?.reason.kind, 'tool-calls')
@@ -326,9 +328,9 @@ for (const { scenario, peer, step, code, accountCode } of [
     })
     const success = t.mock.method(pool, 'reportAccountSuccess')
     const failure = t.mock.method(pool, 'reportAccountFailure')
-    const chunks = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model, sessionId,
+    const chunks = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model, sessionId: fixtureSession(sessionId),
       messages: [{ role: 'user', content: [{ type: 'text', text: `ACP_TERMINAL_CASE:${peer}` }] }],
-    } as GenerateOptions))
+    } as GenerateOptions<string>))
     const finish = chunks.find(c => c.type === 'finish')
     assert.equal(finish?.reason.kind, 'error')
     assert.equal(finish?.reason.failure?.code, code)
@@ -349,9 +351,9 @@ async function assertMirrorContinuation(format: 'legacy' | 'tool role' | 'runtim
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         tools: [mirrorSchema],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'please USE_TOOL now' }] } as Message],
+        messages: [fixtureUser('please USE_TOOL now')],
         sessionId: 'dsh-tool-conv',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
 
     assert.deepEqual(permissionLog, ['run_command'])
@@ -427,7 +429,7 @@ async function assertMirrorContinuation(format: 'legacy' | 'tool role' | 'runtim
         tools: [mirrorSchema],
         messages: continuationMessages,
         sessionId: 'dsh-tool-conv',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
 
     const text2 = span2
@@ -449,7 +451,7 @@ async function assertMirrorContinuation(format: 'legacy' | 'tool role' | 'runtim
 
     const followUp = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'claude-sonnet-5-5', sessionId: 'dsh-tool-conv',
       messages: [...history, { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'switch model' }] }],
-    } as unknown as GenerateOptions))
+    } as unknown as GenerateOptions<string>))
     assert.equal(followUp.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '[sess_1#2] switch model')
     assert.equal(pool.getStatus().sessions[0]?.contextUsed, null)
     assert.equal(pool.getStatus().sessions[0]?.contextSize, 0)
@@ -478,7 +480,7 @@ for (const scenario of ['follow-up', 'error', 'abort', 'abort follow-up', 'next 
     const marker = scenario === 'error' ? 'MIDTURN_NATIVE_ERROR' : scenario === 'abort' ? 'MIDTURN_NATIVE_ABORT' : 'MIDTURN_NATIVE'
     const controller = new AbortController()
     const history: unknown[] = [{ role: 'user', content: [{ type: 'text', text: marker }] }]
-    const stream = () => adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId, tools, messages: history, signal: controller.signal } as unknown as GenerateOptions)
+    const stream = () => adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId, tools, messages: history, signal: controller.signal } as unknown as GenerateOptions<string>)
     runs.beginHostTurn(sessionId, 1)
     const first = await collectChunks(stream())
     assert.equal(first.find(c => c.type === 'finish')?.reason.kind, 'tool-calls')
@@ -533,7 +535,7 @@ for (const scenario of ['follow-up', 'error', 'abort', 'abort follow-up', 'next 
       runs.beginHostTurn(sessionId, 2)
       const fresh = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId,
         messages: [{ role: 'user', content: [{ type: 'text', text: 'After cancellation' }] }],
-      } as unknown as GenerateOptions))
+      } as unknown as GenerateOptions<string>))
       assert.equal(fresh.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''), '[sess_1#3] After cancellation')
       const canceled = followUpRun.items[1]
       assert.equal(canceled?.kind === 'done' && canceled.stopReason, 'cancelled')
@@ -564,7 +566,7 @@ test('each mirrored DSH step reports the exact usage of its agy model calls from
     const userMsg = { role: 'user', content: [{ type: 'text', text: 'please USE_TOOL now' }] }
     // A fresh fake agy process names its first ACP session sess_1.
     const span1 = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', tools: [mirrorSchema],
-      messages: [userMsg], sessionId: 'dsh-transcript' } as unknown as GenerateOptions))
+      messages: [userMsg], sessionId: 'dsh-transcript' } as unknown as GenerateOptions<string>))
     const usage1 = span1.filter(c => c.type === 'usage')
     assert.equal(usage1.length, 1)
     assert.deepEqual(usage1[0]!.type === 'usage' && usage1[0]!.usage,
@@ -578,7 +580,7 @@ test('each mirrored DSH step reports the exact usage of its agy model calls from
     const span2 = await collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', tools: [mirrorSchema],
       messages: [userMsg, { role: 'assistant', content: [toolBlockEnd.block] },
         { role: 'tool', source: { kind: 'tool' }, toolCallId: toolBlockEnd.block.id, content: rendered, isError: false }],
-      sessionId: 'dsh-transcript' } as unknown as GenerateOptions))
+      sessionId: 'dsh-transcript' } as unknown as GenerateOptions<string>))
     const usage2 = span2.filter(c => c.type === 'usage')
     assert.equal(usage2.length, 1)
     // The cached second call is reported as such (94% hit), not as the run-cumulative ACP envelope.
@@ -618,7 +620,7 @@ for (const scenario of ['cached', 'error', 'cancelled', 'no-usage', 'transcript'
     const sessionId = 'dsh-usage-across-tools'
     const tools = [{ name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }]
     const messages: unknown[] = [{ role: 'user', content: [{ type: 'text', text: `USAGE_ACROSS_TOOLS ${scenario}` }] }]
-    const stream = () => collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId, tools, messages } as unknown as GenerateOptions))
+    const stream = () => collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId, tools, messages } as unknown as GenerateOptions<string>))
     const usageOf = (span: StreamChunk[]) => span.filter(c => c.type === 'usage').map(c => c.usage)
     const samples = []
     const boundaryUsage = [
@@ -678,8 +680,8 @@ test('resolved reasoning defaults match persistent ACP selection after returning
   const model = 'gemini-4-neon'
   const resolve = async () => (await adapter.resolveModel(PROVIDER_ID, model)).reasoning
   const turn = (effort?: string) => collectChunks(adapter.stream({ provider: PROVIDER_ID, model,
-    reasoningEffort: effort, sessionId: 'reasoning', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
-  } as GenerateOptions))
+    reasoningEffort: effort, sessionId: fixtureSession('reasoning'), messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  } as GenerateOptions<string>))
   try {
     const listed = (await adapter.listModels(PROVIDER_ID)).map(m => m.id)
     assert.deepEqual(listed, ['gemini-4-neon', 'claude-sonnet-5-5'])
@@ -708,10 +710,10 @@ test('AcpAdapter.stream() propagates AbortSignal to session/cancel and finishes 
     for await (const chunk of adapter.stream({
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'SLOW_CANCEL test' }] } as Message],
-      sessionId: 'dsh-cancel-conv',
+      messages: [fixtureUser('SLOW_CANCEL test')],
+      sessionId: fixtureSession('dsh-cancel-conv'),
       signal: ac.signal,
-    } as GenerateOptions)) {
+    } as GenerateOptions<string>)) {
       chunks.push(chunk)
       if (chunk.type === 'text-delta') {
         ac.abort()
@@ -733,9 +735,9 @@ test('AcpAdapter.stream() propagates AbortSignal to session/cancel and finishes 
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'after cancel' }] } as Message],
-        sessionId: 'dsh-cancel-conv',
-      } as GenerateOptions),
+        messages: [fixtureUser('after cancel')],
+        sessionId: fixtureSession('dsh-cancel-conv'),
+      } as GenerateOptions<string>),
     )
     const followText = followUp
       .filter((c) => c.type === 'text-delta')
@@ -757,9 +759,9 @@ test('AcpAdapter.stream() emits live pending tool card immediately, merges incre
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         tools: [mirrorSchema],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'run LIVE_TOOL_INCREMENTAL' }] } as Message],
+        messages: [fixtureUser('run LIVE_TOOL_INCREMENTAL')],
         sessionId: 'dsh-live-tool',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
     const toolBlockEnd = span1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
     assert.ok(toolBlockEnd && toolBlockEnd.type === 'block-end' && toolBlockEnd.block.type === 'tool-call')
@@ -795,7 +797,7 @@ test('AcpAdapter.stream() emits live pending tool card immediately, merges incre
           { role: 'tool', toolCallId: toolBlockEnd.block.id, content: rendered, isError: false },
         ],
         sessionId: 'dsh-live-tool',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
     assert.equal(span2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Live tool finished.')
   } finally {
@@ -812,9 +814,9 @@ test('empty placeholder in_progress tool emits immediately and upgrades via pres
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         tools: [mirrorSchema],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'EMPTY_PLACEHOLDER_TOOL' }] } as Message],
+        messages: [fixtureUser('EMPTY_PLACEHOLDER_TOOL')],
         sessionId: 'dsh-empty-tool',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
     const toolBlockEnd = span1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
     assert.ok(toolBlockEnd && toolBlockEnd.type === 'block-end' && toolBlockEnd.block.type === 'tool-call')
@@ -844,9 +846,9 @@ test('aborting exec.signal during live mirrorTool.execute cancels the underlying
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         tools: [mirrorSchema],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'SLOW_TOOL_CANCEL' }] } as Message],
+        messages: [fixtureUser('SLOW_TOOL_CANCEL')],
         sessionId: 'dsh-tool-abort',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
     const toolBlockEnd = span1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
     assert.ok(toolBlockEnd && toolBlockEnd.type === 'block-end' && toolBlockEnd.block.type === 'tool-call')
@@ -867,9 +869,9 @@ test('aborting exec.signal during live mirrorTool.execute cancels the underlying
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'ping after abort' }] } as Message],
-        sessionId: 'dsh-tool-abort',
-      } as GenerateOptions),
+        messages: [fixtureUser('ping after abort')],
+        sessionId: fixtureSession('dsh-tool-abort'),
+      } as GenerateOptions<string>),
     )
     assert.equal(follow.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '[sess_1#2] ping after abort')
   } finally {
@@ -887,9 +889,9 @@ test('parallel tool calls with out-of-order completion resume cleanly without du
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         tools: [mirrorSchema],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'PARALLEL_TOOLS' }] } as Message],
+        messages: [fixtureUser('PARALLEL_TOOLS')],
         sessionId: 'dsh-parallel',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
     const toolBlocks = span1
       .filter((c): c is Extract<StreamChunk, { type: 'block-end' }> => c.type === 'block-end' && c.block.type === 'tool-call')
@@ -926,7 +928,7 @@ test('parallel tool calls with out-of-order completion resume cleanly without du
           tools: [mirrorSchema],
           messages,
           sessionId: 'dsh-parallel',
-        } as unknown as GenerateOptions),
+        } as unknown as GenerateOptions<string>),
       )
       finalText += nextSpan.filter(c => c.type === 'text-delta').map(c => c.text).join('')
       const moreTools = nextSpan
@@ -953,9 +955,9 @@ test('parallel tool calls with out-of-order completion resume cleanly without du
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         tools: [codeSchema],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'LIVE_TOOL_INCREMENTAL' }] } as Message],
+        messages: [fixturePtcSdk(MIRROR_TOOL_NAME), fixtureUser('LIVE_TOOL_INCREMENTAL')],
         sessionId: 'dsh-code-mode',
-      } as unknown as GenerateOptions),
+      } as unknown as GenerateOptions<string>),
     )
     const codeBlock = codeSpan.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
     assert.ok(codeBlock && codeBlock.type === 'block-end' && codeBlock.block.type === 'tool-call')
@@ -976,11 +978,11 @@ test('host system instructions pass via prompt blocks (never _meta.antigravity.s
         model: 'gemini-4-neon',
         system: 'Rule Alpha',
         messages: [
-          { role: 'system', content: [{ type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' }] } as Message,
-          { role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM 1' }] } as Message,
+          createSystemMessage('You are an AI agent powered by DeepSeek Harness.'),
+          fixtureUser('ECHO_SYSTEM 1'),
         ],
         sessionId: 'dsh-sys',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     const out1 = t1.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.match(out1, /^SYS=NONE\|\|PROMPT=<host_system_instructions>[\s\S]*Rule Alpha[\s\S]*DeepSeek Harness[\s\S]*<\/host_system_instructions>/)
@@ -992,11 +994,11 @@ test('host system instructions pass via prompt blocks (never _meta.antigravity.s
         model: 'gemini-4-neon',
         system: 'Rule Alpha',
         messages: [
-          { role: 'system', content: [{ type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' }] } as Message,
-          { role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM 2' }] } as Message,
+          createSystemMessage('You are an AI agent powered by DeepSeek Harness.'),
+          fixtureUser('ECHO_SYSTEM 2'),
         ],
         sessionId: 'dsh-sys',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     const out2 = t2.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.equal(out2.includes('<host_system_instructions>'), false)
@@ -1008,9 +1010,9 @@ test('host system instructions pass via prompt blocks (never _meta.antigravity.s
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         system: 'Rule Beta',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM 3' }] } as Message],
-        sessionId: 'dsh-sys',
-      } as GenerateOptions),
+        messages: [fixtureUser('ECHO_SYSTEM 3')],
+        sessionId: fixtureSession('dsh-sys'),
+      } as GenerateOptions<string>),
     )
     const out3 = t3.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.match(out3, /<host_system_instructions_updated>[\s\S]*Rule Beta[\s\S]*<\/host_system_instructions_updated>/)
@@ -1021,9 +1023,9 @@ test('host system instructions pass via prompt blocks (never _meta.antigravity.s
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM 4' }] } as Message],
-        sessionId: 'dsh-sys',
-      } as GenerateOptions),
+        messages: [fixtureUser('ECHO_SYSTEM 4')],
+        sessionId: fixtureSession('dsh-sys'),
+      } as GenerateOptions<string>),
     )
     const out4 = t4.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.equal(out4.includes('<host_system_instructions_updated>'), false)
@@ -1041,9 +1043,9 @@ test('host system instructions pass via prompt blocks (never _meta.antigravity.s
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         system: 'Fallback Rule',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM fb' }] } as Message],
-        sessionId: 'dsh-sys-fb',
-      } as GenerateOptions),
+        messages: [fixtureUser('ECHO_SYSTEM fb')],
+        sessionId: fixtureSession('dsh-sys-fb'),
+      } as GenerateOptions<string>),
     )
     const out = fb.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.match(out, /^SYS=NONE\|\|PROMPT=<host_system_instructions>[\s\S]*Fallback Rule/)
@@ -1063,8 +1065,8 @@ test('options.purpose auxiliary calls enforce mode=default, deny all permissions
         model: 'gemini-4-neon',
         purpose: 'session-title',
         system: 'Generate a short title.',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'AUX_TRY_TOOL' }] } as Message],
-      } as GenerateOptions),
+        messages: [fixtureUser('AUX_TRY_TOOL')],
+      } as GenerateOptions<string>),
     )
     const auxText = auxChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.equal(auxText, 'AUX_MODE=default|READ=false|EXEC=false|SYS=NONE')
@@ -1079,10 +1081,10 @@ test('options.purpose auxiliary calls enforce mode=default, deny all permissions
         purpose: 'compaction',
         system: 'Summarize concisely.',
         messages: [
-          { role: 'system', content: [{ type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' }] } as Message,
-          { role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM aux' }] } as Message,
+          createSystemMessage('You are an AI agent powered by DeepSeek Harness.'),
+          fixtureUser('ECHO_SYSTEM aux'),
         ],
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     const auxSysText = auxSysChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.match(auxSysText, /^SYS=NONE\|\|PROMPT=<host_system_instructions>[\s\S]*Summarize concisely\.[\s\S]*Auxiliary Task: compaction/)
@@ -1092,8 +1094,8 @@ test('options.purpose auxiliary calls enforce mode=default, deny all permissions
       async () => collectChunks(adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'anonymous' }] } as Message],
-      } as GenerateOptions)),
+        messages: [fixtureUser('anonymous')],
+      } as GenerateOptions<string>)),
       /identified DSH conversation turn/,
     )
   } finally {
@@ -1109,9 +1111,9 @@ test('AcpRpcError preserves persistent process and releases turn lock immediatel
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'RPC_ERR_RECOVERABLE' }] } as Message],
-        sessionId: 'dsh-rpc-keep',
-      } as GenerateOptions),
+        messages: [fixtureUser('RPC_ERR_RECOVERABLE')],
+        sessionId: fixtureSession('dsh-rpc-keep'),
+      } as GenerateOptions<string>),
     )
     const errFinish = errTurn.find(c => c.type === 'finish')
     assert.ok(errFinish && errFinish.type === 'finish' && errFinish.reason.kind === 'error')
@@ -1122,9 +1124,9 @@ test('AcpRpcError preserves persistent process and releases turn lock immediatel
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'still alive' }] } as Message],
-        sessionId: 'dsh-rpc-keep',
-      } as GenerateOptions),
+        messages: [fixtureUser('still alive')],
+        sessionId: fixtureSession('dsh-rpc-keep'),
+      } as GenerateOptions<string>),
     )
     assert.equal(okTurn.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '[sess_1#2] still alive')
 
@@ -1134,9 +1136,9 @@ test('AcpRpcError preserves persistent process and releases turn lock immediatel
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'TIMEOUT_NEVER_REPLY' }] } as Message],
-        sessionId: 'dsh-rpc-keep',
-      } as GenerateOptions),
+        messages: [fixtureUser('TIMEOUT_NEVER_REPLY')],
+        sessionId: fixtureSession('dsh-rpc-keep'),
+      } as GenerateOptions<string>),
     )
     const timeoutFinish = timeoutTurn.find(c => c.type === 'finish')
     assert.ok(timeoutFinish && timeoutFinish.type === 'finish' && timeoutFinish.reason.kind === 'error')
@@ -1167,12 +1169,12 @@ test('pre-output process crash auto-recovers once with digest, reports sanitized
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         messages: [
-          { role: 'user', content: [{ type: 'text', text: 'earlier context' }] } as Message,
-          { role: 'assistant', content: [{ type: 'text', text: 'earlier answer' }] } as Message,
-          { role: 'user', content: [{ type: 'text', text: 'CRASH_BEFORE_OUTPUT now' }] } as Message,
+          fixtureUser('earlier context'),
+          fixtureAssistant('earlier answer'),
+          fixtureUser('CRASH_BEFORE_OUTPUT now'),
         ],
         sessionId: 'dsh-crash-once',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     const recoveredText = recovered.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.match(recoveredText, /^RECOVERED:/)
@@ -1184,9 +1186,9 @@ test('pre-output process crash auto-recovers once with digest, reports sanitized
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'claude-sonnet-5-5',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'after sync crash' }] } as Message],
-        sessionId: 'dsh-crash-once',
-      } as GenerateOptions),
+        messages: [fixtureUser('after sync crash')],
+        sessionId: fixtureSession('dsh-crash-once'),
+      } as GenerateOptions<string>),
     )
     assert.match(syncRecovered.filter(c => c.type === 'text-delta').map(c => c.text).join(''), /after sync crash/)
     delete process.env.FAKE_CRASH_ON_SYNC_FILE
@@ -1197,9 +1199,9 @@ test('pre-output process crash auto-recovers once with digest, reports sanitized
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'CRASH_BEFORE_OUTPUT again' }] } as Message],
-        sessionId: 'dsh-crash-always',
-      } as GenerateOptions),
+        messages: [fixtureUser('CRASH_BEFORE_OUTPUT again')],
+        sessionId: fixtureSession('dsh-crash-always'),
+      } as GenerateOptions<string>),
     )
     const failFinish = failed.find(c => c.type === 'finish')
     assert.ok(failFinish && failFinish.type === 'finish' && failFinish.reason.kind === 'error')
@@ -1214,9 +1216,9 @@ test('pre-output process crash auto-recovers once with digest, reports sanitized
       adapter.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'EXIT_IDLE_SOON' }] } as Message],
-        sessionId: 'dsh-idle-exit',
-      } as GenerateOptions),
+        messages: [fixtureUser('EXIT_IDLE_SOON')],
+        sessionId: fixtureSession('dsh-idle-exit'),
+      } as GenerateOptions<string>),
     )
     assert.equal(idleTurn.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'bye soon')
     await new Promise(r => setTimeout(r, 150))
@@ -1268,9 +1270,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello from HK' }] } as Message],
-        sessionId: 'dsh-hk-block',
-      } as GenerateOptions),
+        messages: [fixtureUser('hello from HK')],
+        sessionId: fixtureSession('dsh-hk-block'),
+      } as GenerateOptions<string>),
     )
     const finMain = blockedMain.find(c => c.type === 'finish')
     assert.ok(finMain && finMain.type === 'finish' && finMain.reason.kind === 'error')
@@ -1282,8 +1284,8 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
         purpose: 'session-title',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize title' }] } as Message],
-      } as GenerateOptions),
+        messages: [fixtureUser('summarize title')],
+      } as GenerateOptions<string>),
     )
     const finAux = blockedAux.find(c => c.type === 'finish')
     assert.ok(finAux && finAux.type === 'finish' && finAux.reason.kind === 'error')
@@ -1297,9 +1299,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'turn 1 on US' }] } as Message],
-        sessionId: 'dsh-drift-reuse',
-      } as GenerateOptions),
+        messages: [fixtureUser('turn 1 on US')],
+        sessionId: fixtureSession('dsh-drift-reuse'),
+      } as GenerateOptions<string>),
     )
     assert.equal(turn1.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '[sess_1#1] turn 1 on US')
     assert.equal(launches, 1)
@@ -1311,9 +1313,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'turn 2 drifted to HK' }] } as Message],
-        sessionId: 'dsh-drift-reuse',
-      } as GenerateOptions),
+        messages: [fixtureUser('turn 2 drifted to HK')],
+        sessionId: fixtureSession('dsh-drift-reuse'),
+      } as GenerateOptions<string>),
     )
     const finDrift = driftedTurn2.find(c => c.type === 'finish')
     assert.ok(finDrift && finDrift.type === 'finish' && finDrift.reason.kind === 'error')
@@ -1327,9 +1329,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'turn 3 back on US' }] } as Message],
-        sessionId: 'dsh-drift-reuse',
-      } as GenerateOptions),
+        messages: [fixtureUser('turn 3 back on US')],
+        sessionId: fixtureSession('dsh-drift-reuse'),
+      } as GenerateOptions<string>),
     )
     assert.equal(turn3.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '[sess_1#2] turn 3 back on US')
 
@@ -1338,9 +1340,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'FORCE_GEO_400' }] } as Message],
-        sessionId: 'dsh-drift-reuse',
-      } as GenerateOptions),
+        messages: [fixtureUser('FORCE_GEO_400')],
+        sessionId: fixtureSession('dsh-drift-reuse'),
+      } as GenerateOptions<string>),
     )
     const fin400 = leaked400.find(c => c.type === 'finish')
     assert.ok(fin400 && fin400.type === 'finish' && fin400.reason.kind === 'error')
@@ -1353,9 +1355,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'immediate follow-up' }] } as Message],
-        sessionId: 'dsh-drift-reuse',
-      } as GenerateOptions),
+        messages: [fixtureUser('immediate follow-up')],
+        sessionId: fixtureSession('dsh-drift-reuse'),
+      } as GenerateOptions<string>),
     )
     const finNext = blockedAfter400.find(c => c.type === 'finish')
     assert.ok(finNext && finNext.type === 'finish' && finNext.reason.kind === 'error')
@@ -1368,9 +1370,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'INLINE_GEO_400' }] } as Message],
-        sessionId: 'dsh-inline-geo',
-      } as GenerateOptions),
+        messages: [fixtureUser('INLINE_GEO_400')],
+        sessionId: fixtureSession('dsh-inline-geo'),
+      } as GenerateOptions<string>),
     )
     const finInlineGeo = inlineGeoTurn.find(c => c.type === 'finish')
     assert.ok(finInlineGeo && finInlineGeo.type === 'finish' && finInlineGeo.reason.kind === 'error')
@@ -1419,9 +1421,9 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
       adapterMulti.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello multi geo' }] } as Message],
-        sessionId: 'dsh-multi-geo',
-      } as GenerateOptions),
+        messages: [fixtureUser('hello multi geo')],
+        sessionId: fixtureSession('dsh-multi-geo'),
+      } as GenerateOptions<string>),
     )
     const text = failoverTurn.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.equal(text, '<acct-us> [sess_1#1] hello multi geo')
@@ -1466,20 +1468,20 @@ for (const scenario of ['before grant', 'after grant', 'repeat exit', 'caller ca
     const adapter = new AcpAdapter({ pool, runs, getConfig: () => cfg })
     const mirror = defineAgyAcpMirrorTool(runs)
     const history: Message[] = [
-      { role: 'user', content: [{ type: 'text', text: 'earlier context' }] },
-      { role: 'assistant', content: [{ type: 'text', text: 'ack' }] },
-      { role: 'user', content: [{ type: 'text', text: 'APPROVAL_EXIT' + (scenario === 'after grant' ? ' AFTER_GRANT' : '') }] },
-    ] as Message[]
+      fixtureUser('earlier context'),
+      fixtureAssistant('ack'),
+      fixtureUser('APPROVAL_EXIT' + (scenario === 'after grant' ? ' AFTER_GRANT' : '')),
+    ]
     const stream = () => collectChunks(adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId, messages: history, signal: caller.signal,
-      tools: [{ name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }] } as unknown as GenerateOptions))
+      tools: [{ name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }] } as unknown as GenerateOptions<string>))
     async function mirrorResult(chunks: StreamChunk[]) {
       const end = chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call')
       assert.ok(end?.type === 'block-end' && end.block.type === 'tool-call')
       const args = JSON.parse(end.block.arguments)
       const result = await mirror.execute(args, { agent: { session: { id: sessionId } } } as ToolRunContext)
       const content = mirror.output.render(args, result as never)
-      history.push({ role: 'assistant', content: [end.block] } as Message,
-        { role: 'tool', toolCallId: end.block.id, content } as unknown as Message)
+      history.push(createAssistantMessage({ source: { provider: PROVIDER_ID, model: 'gemini-4-neon' }, content: [end.block] }),
+        createToolResultMessage({ callId: end.block.id, content, isError: false }))
       return result as { output: string; isError: boolean }
     }
 
@@ -1532,7 +1534,7 @@ test('SIGTERM after reasoning recovers once with distinct block indices, while p
       provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: `reasoning-${partial}`,
       messages: [{ role: 'user', content: [{ type: 'text',
         text: 'CRASH_BEFORE_OUTPUT DURING_REASONING' + (partial ? ' ANSWER_STARTED' : '') }] }],
-    } as unknown as GenerateOptions))
+    } as unknown as GenerateOptions<string>))
     assert.equal(readFileSync(counter, 'utf8'), partial ? '1' : '2')
     assert.deepEqual(chunks.filter(c => c.type === 'block-start').map(c => c.index), [0, 1])
     assert.deepEqual(chunks.filter(c => c.type === 'block-end').map(c => c.index), [0, 1])
@@ -1574,9 +1576,9 @@ test('session/load preserves native context across idle and restart, retains the
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'first turn' }] } as Message],
-        sessionId: 'conv-load-1',
-      } as GenerateOptions),
+        messages: [fixtureUser('first turn')],
+        sessionId: fixtureSession('conv-load-1'),
+      } as GenerateOptions<string>),
     )
     assert.equal(t1.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '[sess_1#1] first turn')
     assert.equal(pool1.getStatus().persistedSessions, 1)
@@ -1591,9 +1593,9 @@ test('session/load preserves native context across idle and restart, retains the
 
     // Turn 2: restores sess_1 via session/load -> turn #2, NO <prior_conversation_digest>, NO leaked replay text, contextUsed=1234 restored!
     const history2: Message[] = [
-      { role: 'user', content: [{ type: 'text', text: 'first turn' }] } as Message,
-      { role: 'assistant', content: [{ type: 'text', text: '[sess_1#1] first turn' }] } as Message,
-      { role: 'user', content: [{ type: 'text', text: 'second turn after idle' }] } as Message,
+      fixtureUser('first turn'),
+      fixtureAssistant('[sess_1#1] first turn'),
+      fixtureUser('second turn after idle'),
     ]
     const t2 = await collectChunks(
       adapter1.stream({
@@ -1601,7 +1603,7 @@ test('session/load preserves native context across idle and restart, retains the
         model: 'gemini-4-neon',
         messages: history2,
         sessionId: 'conv-load-1',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     const text2 = t2.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.equal(text2, '[sess_1#2] second turn after idle')
@@ -1617,9 +1619,9 @@ test('session/load preserves native context across idle and restart, retains the
       adapter1.stream({
         provider: PROVIDER_ID,
         model: 'gemini-4-neon',
-        messages: [...history2, { role: 'user', content: [{ type: 'text', text: 'EMIT_DYNAMIC_UPDATES' }] } as Message],
+        messages: [...history2, fixtureUser('EMIT_DYNAMIC_UPDATES')],
         sessionId: 'conv-load-1',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     assert.equal(dynTurn.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Dynamic updates pushed.')
     const afterDyn = pool1.getStatus().sessions[0]!
@@ -1651,9 +1653,9 @@ test('session/load preserves native context across idle and restart, retains the
 
   try {
     const history3: Message[] = [
-      { role: 'user', content: [{ type: 'text', text: 'first turn' }] } as Message,
-      { role: 'assistant', content: [{ type: 'text', text: 'reply 1' }] } as Message,
-      { role: 'user', content: [{ type: 'text', text: 'turn after restart' }] } as Message,
+      fixtureUser('first turn'),
+      fixtureAssistant('reply 1'),
+      fixtureUser('turn after restart'),
     ]
     const turnAfterRestart = {
       provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: 'conv-load-1',
@@ -1717,7 +1719,7 @@ test('session/load preserves native context across idle and restart, retains the
         model: 'gemini-4-neon',
         messages: history3,
         sessionId: 'conv-load-1',
-      } as GenerateOptions),
+      } as GenerateOptions<string>),
     )
     const text4 = t4.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     assert.match(text4, /prior_conversation_digest/)
@@ -1740,9 +1742,9 @@ test('pool.dispose() during an in-flight turn reports a plugin reload reason ins
     for await (const c of adapter.stream({
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'SLOW_CANCEL please' }] } as Message],
-      sessionId: 'dsh-reload-1',
-    } as GenerateOptions)) {
+      messages: [fixtureUser('SLOW_CANCEL please')],
+      sessionId: fixtureSession('dsh-reload-1'),
+    } as GenerateOptions<string>)) {
       chunks.push(c)
       if (c.type === 'text-delta' && chunks.filter(x => x.type === 'text-delta').length === 1) pool.dispose()
     }

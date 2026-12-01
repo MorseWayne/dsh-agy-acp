@@ -57,7 +57,7 @@ export interface ReverseMcpBridgeOptions {
    * (`dsh_discover_tools` / `dsh_call_tool`), and disabled (`off`) tools; `schema-budget`
    * becomes a last-resort safety net rather than normal-path truncation.
    */
-  toolPolicy?: McpToolPolicyConfig | EffectiveMcpToolPolicy
+  toolPolicy?: McpToolPolicyConfig | EffectiveMcpToolPolicy | (() => EffectiveMcpToolPolicy)
   /** Legacy compatibility flag paired with `toolPolicy` (maps unset overlapping groups to `'replace'`). */
   legacyExposeOverlappingTools?: boolean
   serverName?: string
@@ -205,7 +205,7 @@ export class ReverseMcpBridge {
   private server: Server | null = null
   private readonly token: string
   private readonly blocked: Set<string>
-  private readonly effectivePolicy: EffectiveMcpToolPolicy | null
+  private readonly readPolicy: () => EffectiveMcpToolPolicy | null
   private readonly serverName: string
   private readonly bridgeScriptPath: string
   private readonly maxConcurrentCalls: number
@@ -222,14 +222,17 @@ export class ReverseMcpBridge {
 
   constructor(private readonly opts: ReverseMcpBridgeOptions) {
     this.token = randomBytes(32).toString('hex')
-    this.effectivePolicy = opts.toolPolicy
-      ? isEffectivePolicy(opts.toolPolicy)
-        ? opts.toolPolicy
-        : resolveEffectiveMcpToolPolicy(opts.toolPolicy, opts.legacyExposeOverlappingTools)
-      : null
+    const policy = opts.toolPolicy
+    if (typeof policy === 'function') {
+      this.readPolicy = policy
+    } else {
+      const fixed = !policy ? null : isEffectivePolicy(policy) ? policy
+        : resolveEffectiveMcpToolPolicy(policy, opts.legacyExposeOverlappingTools)
+      this.readPolicy = () => fixed
+    }
     this.blocked = new Set([
       ...DEFAULT_BLOCKED_TOOLS,
-      ...(!this.effectivePolicy && opts.excludeOverlappingNativeTools ? OVERLAPPING_NATIVE_DSH_TOOLS : []),
+      ...(!opts.toolPolicy && opts.excludeOverlappingNativeTools ? OVERLAPPING_NATIVE_DSH_TOOLS : []),
       ...(opts.blockedTools ?? []),
     ])
     this.serverName = opts.serverName ?? 'dsh-tools'
@@ -453,11 +456,11 @@ export class ReverseMcpBridge {
           ? (params.arguments as Record<string, unknown>)
           : {}
 
-      if (this.effectivePolicy && name === DSH_DISCOVER_TOOLS_NAME) {
+      if (this.opts.toolPolicy && name === DSH_DISCOVER_TOOLS_NAME) {
         return await this.handleDiscoverTools(rawArgs)
       }
 
-      if (this.effectivePolicy && name === DSH_CALL_TOOL_NAME) {
+      if (this.opts.toolPolicy && name === DSH_CALL_TOOL_NAME) {
         const targetName = typeof rawArgs.name === 'string' ? rawArgs.name.trim() : ''
         if (!targetName) {
           return {
@@ -497,7 +500,8 @@ export class ReverseMcpBridge {
       .filter((t) => !this.blocked.has(t.name) && t.name !== DSH_DISCOVER_TOOLS_NAME && t.name !== DSH_CALL_TOOL_NAME)
       .map(normalizeBridgeTool)
 
-    if (!this.effectivePolicy) {
+    const policy = this.readPolicy()
+    if (!policy) {
       return { eager: normalized, lazy: [], off: [] }
     }
 
@@ -505,7 +509,7 @@ export class ReverseMcpBridge {
     const lazy: NormalizedBridgeTool[] = []
     const off: NormalizedBridgeTool[] = []
     for (const tool of normalized) {
-      const { mode } = resolveToolExposure(tool.name, this.effectivePolicy)
+      const { mode } = resolveToolExposure(tool.name, policy)
       if (mode === 'eager') eager.push(tool)
       else if (mode === 'lazy') lazy.push(tool)
       else off.push(tool)
@@ -614,8 +618,9 @@ export class ReverseMcpBridge {
         isError: true,
       }
     }
-    if (this.effectivePolicy) {
-      const { mode } = resolveToolExposure(name, this.effectivePolicy)
+    const policy = this.readPolicy()
+    if (policy) {
+      const { mode } = resolveToolExposure(name, policy)
       if (mode === 'off') {
         return {
           content: [{ type: 'text', text: `Tool "${name}" is disabled by the user's reverse MCP tool policy.` }],

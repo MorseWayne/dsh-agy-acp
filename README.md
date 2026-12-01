@@ -32,7 +32,7 @@ Persistent ACP JSON-RPC 2.0 Sessions · Tiered Reverse MCP Gateway · Native Cha
 | **Native Chat Tool Cards & Accurate Cache Metering** | Registers a native DSH `tool.call.toolview` renderer showing `ReadBlock` (clickable file/line links), `DiffBlock` (`+N -M` totals), `TerminalBlock` (cleaned output & exit-code badges), `SearchBlock`, `WebBlock`, and task checklists for both live turns and session replay; tails `transcript.jsonl` to report exact per-step cache hit rate and live context occupancy. |
 | **Anonymous Egress Geo-Fence** | Zero third-party IP services — probes anonymous Google endpoints using Go `agy`-aligned proxy routing (`NO_PROXY` / HTTP `CONNECT` / SOCKS5H / TUN). Restricted regions (e.g. `HK` / `CN`) fail closed locally with zero upstream requests, and leaked `400` responses tear down stale connections and failover immediately. |
 | **Multi-Account 5h/7d Quota & TOS Quarantine** | Visualizes 5-hour and 7-day quota windows, supports opt-in quota-aware scheduling and ≤15% low-quota alerts, and isolates `TOS_VIOLATION` across all model families while halting automatic failover to prevent cascading account bans. |
-| **DSH-Native Console & Access Control** | On-demand SSE listeners with 180ms coalescing, cached tool catalogs, native light/dark `--dsw-alias-*` styling, and full DSH `connection.requestRejection` trust & authentication enforcement across every HTTP and SSE route. |
+| **DSH-Native Console & Access Control** | On-demand SSE listeners with 180ms coalescing, cached tool catalogs, native light/dark `--dsw-alias-*` styling, and DSH WebServer authentication and owner checks across every HTTP and SSE route. |
 
 ---
 
@@ -89,6 +89,8 @@ Layered controls for default model/reasoning effort, cross-provider auto-review 
 ---
 
 ## Quick Start
+
+This checkout targets DSH **0.2.3-alpha.3**. In Code Mode the host exposes only `run_code`. The bridge reads binding names from the current step’s `tools:sdk` section. Argument types come from its TypeScript declarations, and DSH validates each nested call.
 
 ### Requirements
 - **Node.js `>= 24`**
@@ -165,7 +167,7 @@ Permission policy always belongs to the initiating DSH session (legacy `permissi
 
 > **Hard sandbox & HTTP access invariants**:
 > - Every restricted call (model discovery, auxiliary prompts, quota probes, `/agy-acp doctor`) requires `enforcement === 'full'` from host `sandbox.confine`; if unavailable, execution is refused instead of downgrading.
-> - Every `/plugins/agy-acp/*` HTTP and SSE route binds to DSH's `connection` service and enforces `connection.requestRejection(req)` (Host/Origin trust fence + browser session cookie authentication) before handling requests, requires `application/json` on all `POST` endpoints, and responds with `Cache-Control: no-store`.
+> - Every `/plugins/agy-acp/*` HTTP and SSE route declares `auth: required` and checks the authenticated peer's owner principal before handling requests, requires `application/json` on all `POST` endpoints, and responds with `Cache-Control: no-store`.
 
 ---
 

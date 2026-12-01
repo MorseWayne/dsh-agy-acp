@@ -1,3 +1,4 @@
+import { fixturePtcSdk, fixtureUser } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
 import { chmodSync } from 'node:fs'
 import path from 'node:path'
@@ -26,7 +27,7 @@ async function collectChunks(iterable: AsyncIterable<StreamChunk>): Promise<Stre
   return chunks
 }
 
-function createDelegationHarness(opts?: { canUseMirrorTool?: (sessionKey: string) => boolean }) {
+function createDelegationHarness() {
   const cfg = resolveConfig({
     enabled: true,
     mcpBridge: true,
@@ -101,7 +102,6 @@ function createDelegationHarness(opts?: { canUseMirrorTool?: (sessionKey: string
     getConfig: () => cfg,
     pool,
     runs,
-    ...(opts?.canUseMirrorTool ? { canUseMirrorTool: opts.canUseMirrorTool } : {}),
   })
   const mirrorTool = defineAgyAcpMirrorTool(runs)
   const dispose = async () => {
@@ -125,7 +125,7 @@ test('delegates reverse MCP calls as real DSH native tool-call steps, suppresses
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
       tools: hostTools,
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_SINGLE' }] } as Message],
+      messages: [fixtureUser('DELEGATE_MCP_SINGLE')],
       sessionId: 'sess-mcp-std',
     } as unknown as GenerateOptions),
   )
@@ -171,7 +171,7 @@ test('delegates reverse MCP calls as real DSH native tool-call steps, suppresses
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
       tools: hostTools,
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_SINGLE' }] } as Message],
+      messages: [fixtureUser('DELEGATE_MCP_SINGLE')],
       sessionId: 'sess-mcp-std',
     } as unknown as GenerateOptions),
   )
@@ -323,7 +323,7 @@ test('Code Mode (PTC) wraps delegated reverse MCP calls in run_code with require
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
       tools: [tsRunCodeSchema],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_SINGLE' }] } as Message],
+      messages: [fixturePtcSdk('ops_glob'), fixtureUser('DELEGATE_MCP_SINGLE')],
       sessionId: 'sess-mcp-ptc',
     } as unknown as GenerateOptions),
   )
@@ -334,7 +334,7 @@ test('Code Mode (PTC) wraps delegated reverse MCP calls in run_code with require
   assert.equal(calls.length, 1)
   assert.equal(calls[0]!.name, WRAPPER_TOOL_NAME)
   const args = JSON.parse(calls[0]!.arguments) as { code: string; description: string }
-  assert.equal(args.code, 'return await tools["ops_glob"]({"pattern":["src/**/*.ts"]})')
+  assert.equal(args.code, 'inspect(await tools["ops_glob"]({"pattern":["src/**/*.ts"]}))')
   assert.ok(args.description.trim().length > 0)
 
   const span2 = await collectChunks(
@@ -343,6 +343,7 @@ test('Code Mode (PTC) wraps delegated reverse MCP calls in run_code with require
       model: 'gemini-4-neon',
       tools: [tsRunCodeSchema],
       messages: [
+        fixturePtcSdk('ops_glob'),
         { role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_SINGLE' }] },
         { role: 'assistant', content: calls },
         { role: 'tool', toolCallId: calls[0]!.id, content: [{ type: 'text', text: '["src/a.ts"]' }], isError: false },
@@ -533,7 +534,7 @@ test('restricted subagent without agy_acp_tool still delegates reverse MCP tools
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
       tools: restrictedTools,
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_SINGLE' }] } as Message],
+      messages: [fixtureUser('DELEGATE_MCP_SINGLE')],
       sessionId: 'sess-restricted-subagent',
     } as unknown as GenerateOptions),
   )
@@ -567,7 +568,7 @@ test('restricted subagent without agy_acp_tool still delegates reverse MCP tools
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
       tools: [],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_SINGLE' }] } as Message],
+      messages: [fixtureUser('DELEGATE_MCP_SINGLE')],
       sessionId: 'sess-restricted-subagent',
     } as unknown as GenerateOptions),
   )
@@ -580,7 +581,7 @@ test('restricted subagent without agy_acp_tool still delegates reverse MCP tools
 })
 
 test('restricted PTC subagent delegates MCP via run_code without emitting unavailable agy_acp_tool mirror calls', { timeout: 10_000 }, async (t) => {
-  const harness = createDelegationHarness({ canUseMirrorTool: () => false })
+  const harness = createDelegationHarness()
   t.after(() => harness.dispose())
 
   const tsRunCodeSchema = {
@@ -594,7 +595,7 @@ test('restricted PTC subagent delegates MCP via run_code without emitting unavai
       provider: PROVIDER_ID,
       model: 'gemini-4-neon',
       tools: [tsRunCodeSchema],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_MIXED' }] } as Message],
+      messages: [fixturePtcSdk('ops_glob'), fixtureUser('DELEGATE_MCP_MIXED')],
       sessionId: 'sess-restricted-ptc',
     } as unknown as GenerateOptions),
   )
@@ -614,6 +615,7 @@ test('restricted PTC subagent delegates MCP via run_code without emitting unavai
       model: 'gemini-4-neon',
       tools: [tsRunCodeSchema],
       messages: [
+        fixturePtcSdk('ops_glob'),
         { role: 'user', content: [{ type: 'text', text: 'DELEGATE_MCP_MIXED' }] },
         { role: 'assistant', content: calls1 },
         { role: 'tool', toolCallId: calls1[0]!.id, content: [{ type: 'text', text: 'ptc-ok' }], isError: false },
@@ -707,7 +709,7 @@ test('AcpAdapter injects subagent MCP bridge guidance only when reverse MCP brid
       model: 'gemini-4-neon',
       system: 'Task-category model routing is configured.',
       tools: [mirrorSchema, subagentSchema, ...harness.dshTools],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM subagent-on' }] } as Message],
+      messages: [fixtureUser('ECHO_SYSTEM subagent-on')],
       sessionId: 'sess-subagent-guidance-on',
     } as unknown as GenerateOptions),
   )
@@ -721,7 +723,7 @@ test('AcpAdapter injects subagent MCP bridge guidance only when reverse MCP brid
       model: 'gemini-4-neon',
       system: 'Restricted child prompt.',
       tools: [harness.dshTools[0]!],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'ECHO_SYSTEM subagent-off' }] } as Message],
+      messages: [fixtureUser('ECHO_SYSTEM subagent-off')],
       sessionId: 'sess-subagent-guidance-off',
     } as unknown as GenerateOptions),
   )

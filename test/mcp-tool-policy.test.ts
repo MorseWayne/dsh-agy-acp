@@ -274,6 +274,29 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
   assert.equal(recursive.result?.isError, true)
 })
 
+test('an open bridge applies policy changes to listing, discovery and dispatch', async t => {
+  let policy = resolveEffectiveMcpToolPolicy({ overrides: { workflow: 'lazy' } })
+  const callTool = t.mock.fn(async () => ({ content: [] }))
+  const bridge = new ReverseMcpBridge({ toolPolicy: () => policy, listTools: () => [{ name: 'workflow' }], callTool })
+  await bridge.start()
+  t.after(() => bridge.dispose())
+  const spec = bridge.getHttpMcpServerSpec()!
+  const headers = Object.fromEntries(spec.headers!.map(h => [h.name, h.value]))
+  headers['Content-Type'] = 'application/json'
+  const call = (name: string, args = {}) => rpcCall(spec.url, headers, 1, 'tools/call', { name, arguments: args })
+  assert.equal((await call(DSH_CALL_TOOL_NAME, { name: 'workflow' })).result?.isError, undefined)
+  policy = resolveEffectiveMcpToolPolicy({ overrides: { workflow: 'off' } })
+  assert.deepEqual((await rpcCall(spec.url, headers, 2, 'tools/list')).result?.tools, [])
+  const discovery = await call(DSH_DISCOVER_TOOLS_NAME, { names: ['workflow'] })
+  assert.deepEqual(JSON.parse((discovery.result?.content as Array<{ text: string }>)[0]!.text).notFound, ['workflow'])
+  assert.equal((await call('workflow')).result?.isError, true)
+  assert.equal((await call(DSH_CALL_TOOL_NAME, { name: 'workflow' })).result?.isError, true)
+  assert.equal(callTool.mock.callCount(), 1)
+  policy = resolveEffectiveMcpToolPolicy({ overrides: { workflow: 'eager' } })
+  await call('workflow')
+  assert.equal(callTool.mock.callCount(), 2)
+})
+
 test('prompt builder injects dynamic replacement guidance and compact lazy tool catalog', () => {
   const policy = resolveEffectiveMcpToolPolicy({
     replace: { subagents: 'native', web_search: 'replace', shell_jobs: 'replace' },

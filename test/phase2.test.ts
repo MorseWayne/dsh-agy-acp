@@ -90,15 +90,15 @@ test('HTTP configuration cannot override a DSH session permission or approve ACP
   const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: () => resolveConfig({}), resolveBin: () => null })
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
   const webServer: WebServerLike = {
-    route(method, routePath, handler) {
-      routes.set(`${method} ${routePath}`, handler)
-      return () => routes.delete(`${method} ${routePath}`)
+    register({ path, handler }) {
+      routes.set(path, (req, res) => handler(req, res, { principal: { kind: 'owner' } }))
+      return () => routes.delete(path)
     },
   }
 
   const disposeRoutes = registerAcpRoutes(webServer, pool)
   const server = createServer((req, res) => {
-    const key = `${req.method ?? 'GET'} ${req.url ?? '/'}`
+    const key = req.url ?? '/'
     const handler = routes.get(key)
     if (!handler) {
       res.writeHead(404)
@@ -174,14 +174,14 @@ test('HTTP config save/reset and models/refresh validate input, isolate disk fai
 
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
   const webServer: WebServerLike = {
-    route(method, routePath, handler) {
-      routes.set(`${method} ${routePath}`, handler)
-      return () => routes.delete(`${method} ${routePath}`)
+    register({ path, handler }) {
+      routes.set(path, (req, res) => handler(req, res, { principal: { kind: 'owner' } }))
+      return () => routes.delete(path)
     },
   }
   const disposeRoutes = registerAcpRoutes(webServer, pool)
   const server = createServer((req, res) => {
-    const handler = routes.get(`${req.method ?? 'GET'} ${req.url ?? '/'}`)
+    const handler = routes.get(req.url ?? '/')
     if (!handler) {
       res.writeHead(404)
       res.end('Not found')
@@ -301,14 +301,14 @@ test('HTTP accounts/egress/check enforces JSON Content-Type, validates accountId
 
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
   const webServer: WebServerLike = {
-    route(method, routePath, handler) {
-      routes.set(`${method} ${routePath}`, handler)
-      return () => routes.delete(`${method} ${routePath}`)
+    register({ path, handler }) {
+      routes.set(path, (req, res) => handler(req, res, { principal: { kind: 'owner' } }))
+      return () => routes.delete(path)
     },
   }
   const disposeRoutes = registerAcpRoutes(webServer, pool)
   const server = createServer((req, res) => {
-    const handler = routes.get(`${req.method ?? 'GET'} ${req.url ?? '/'}`)
+    const handler = routes.get(req.url ?? '/')
     if (!handler) {
       res.writeHead(404)
       res.end('Not found')
@@ -604,9 +604,9 @@ test('SSE routes attach pool status listener lazily and coalesce burst broadcast
 
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
   const webServer: WebServerLike = {
-    route(method, routePath, handler) {
-      routes.set(`${method} ${routePath}`, handler)
-      return () => routes.delete(`${method} ${routePath}`)
+    register({ path, handler }) {
+      routes.set(path, (req, res) => handler(req, res, { principal: { kind: 'owner' } }))
+      return () => routes.delete(path)
     },
   }
 
@@ -626,7 +626,7 @@ test('SSE routes attach pool status listener lazily and coalesce burst broadcast
       end() { return this },
     } as unknown as ServerResponse
 
-    const handler = routes.get('GET /plugins/agy-acp/events')
+    const handler = routes.get('/plugins/agy-acp/events')
     assert.ok(handler)
     void handler(req, res)
     assert.equal(pool.listenerCount('status'), 1)

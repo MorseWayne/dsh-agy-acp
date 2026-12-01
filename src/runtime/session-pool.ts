@@ -182,7 +182,7 @@ export interface SessionPoolDeps {
   egressGuard?: EgressGuard
   sessionIndex?: SessionIndex
   usageStore?: UsageStore
-  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean }) => Promise<AcpMcpServerSpec[]>
+  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; ptcBindings?: ReadonlySet<string> }) => Promise<AcpMcpServerSpec[]>
   log?: (msg: string) => void
 }
 
@@ -980,7 +980,7 @@ export class AcpSessionPool extends EventEmitter {
     model = '',
     exclude?: ReadonlySet<string>,
     systemPrompt?: { append: string; hash: string },
-    options?: { forceNew?: boolean; checkReplacementModel?: boolean; effort?: string },
+    options?: { forceNew?: boolean; checkReplacementModel?: boolean; effort?: string; ptcBindings?: ReadonlySet<string> },
   ): Promise<{ client: AcpClient; session: ManagedAcpSession; created: boolean }> {
     if (this.disposed || this.opening.has(key)) throw new Error('ACP session unavailable or opening')
     this.assertModelAccountAvailable(model)
@@ -1125,7 +1125,7 @@ export class AcpSessionPool extends EventEmitter {
         }
         this.releaseLiveSession(key)
       }
-      const mcpServers = await this.deps.getMcpServers?.(key, { preferHttp: supportsMcpHttp(launched.initResult) }) ?? []
+      const mcpServers = await this.deps.getMcpServers?.(key, { preferHttp: supportsMcpHttp(launched.initResult), ptcBindings: options?.ptcBindings }) ?? []
       opening.signal.throwIfAborted()
       if (sessionResult && mcpServers.length) {
         await this.finishHelperSession(client, launched.initResult, sessionResult.sessionId)
