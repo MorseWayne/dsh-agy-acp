@@ -23,6 +23,8 @@ test('resolveConfig applies defaults and parses env-style strings', () => {
 
   const fallback = resolveConfig({ permissionMode: 'invalid-mode' })
   assert.equal(fallback.enabled, true)
+  assert.equal(fallback.mcpBridge, true)
+  assert.equal(resolveConfig({ mcpBridge: false }).mcpBridge, false)
   assert.equal('permissionMode' in fallback, false)
 })
 

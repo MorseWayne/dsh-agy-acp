@@ -2,6 +2,12 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.0.1] - 2026-12-01
+
+### Changed
+
+- The session reverse MCP bridge is enabled by default. Shell commands and background jobs prefer DSH tools so Git can use the DSH service user's author identity and credential helper. Explicit bridge and tool policy settings still take precedence.
+
 ## [2.0.0] - 2026-12-01
 
 ### Compatibility

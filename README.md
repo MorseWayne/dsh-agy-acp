@@ -82,6 +82,8 @@ One-click batch egress check across all enabled accounts, dual 5-hour / 7-day qu
 ### 3. Bridge Config, Cross-Provider Auto-Review & Tiered MCP Policy
 Layered controls for default model/reasoning effort, cross-provider auto-review routing, **Balanced / DSH-First / Minimal** presets, a live **52 KB schema budget meter**, 12 segmented group controls, searchable per-tool overrides, and a sticky save bar.
 
+**Git reports a missing author or prompts again for credentials?** The native shell for a managed account uses `~/.dsh/agy-acp/accounts/<id>` as its home. The session reverse MCP bridge is enabled by default, and shell commands prefer DSH `bash`. If a session still uses the native shell, check that the bridge is enabled and the shell and background jobs group (`shell_jobs`) is set to `replace`. After changing either setting, save and start a new conversation or reset the active connection. Check the effective author with `git var GIT_AUTHOR_IDENT`. For remote deployments, authentication depends on the Git setup available to the DSH service user.
+
 <p align="center">
   <img src="docs/images/console-mcp-config.png" alt="Antigravity ACP Console — Config and Reverse MCP Policy" width="92%" />
 </p>
@@ -130,7 +132,7 @@ After starting or restarting `dsh web`, open **Antigravity ACP → Accounts & Qu
 ### 2. Tiered Reverse MCP Gateway & Native Delegation
 - **Compact eager surface + on-demand discovery** (`src/common/mcp-tool-policy.ts`, `src/mcp/server.ts`):
   - **7 supplemental groups**: core memory (`memory_core`) and delivery skills (`delivery_skills`) are eager by default; office documents, goals/workflows, memory admin, media/system, and third-party plugins stay on-demand.
-  - **5 native-replacement groups**: `subagents` defaults to DSH delegation so host model-routing policies stay intact; web search, file ops, shell jobs, and scheduling keep native `agy` implementations by default and can be toggled to DSH replacement or on-demand coexistence.
+  - **5 native-replacement groups**: Subagents and shell jobs prefer DSH by default. Web search, file operations, and scheduling default to native `agy` tools.
   - **Meta-tool gateway & 52 KB fuse**: lazy tools are discovered and invoked via `dsh_discover_tools` + `dsh_call_tool`, reusing DSH native approval prompts while pausing ACP idle timers; custom eager selections exceeding 52 KB automatically fall back with a warning.
 - **Loopback transport & proxy immunity**: prefers native loopback HTTP MCP (`127.0.0.1` + per-session Bearer auth, stdio fallback on older CLIs) without modifying global `~/.gemini/config/mcp_config.json`; immune to proxy env overrides with `NO_PROXY` hardening, per-call timeout cancellation (`-32001`), and concurrency caps (`-32005`).
 

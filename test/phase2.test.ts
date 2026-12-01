@@ -145,7 +145,7 @@ test('HTTP configuration cannot override a DSH session permission or approve ACP
 })
 
 test('HTTP config save/reset and models/refresh validate input, isolate disk failures, and protect against CSRF', async () => {
-  const baseCfg = resolveConfig({ defaultModel: 'base-model', sessionIdleTtlMs: 1_800_000 })
+  const baseCfg = resolveConfig({ mcpBridge: false, defaultModel: 'base-model', sessionIdleTtlMs: 1_800_000 })
   let cfg = { ...baseCfg }
   let persisted = false
   let failSave = false

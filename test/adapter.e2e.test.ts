@@ -1440,7 +1440,7 @@ for (const scenario of ['before grant', 'after grant', 'repeat exit', 'caller ca
   test(`SIGTERM during a mirror tool call: ${scenario}`, { timeout: 10_000 }, async t => {
     const cwd = mkdtempSync(path.join(os.tmpdir(), 'dsh-approval-exit-'))
     const sessionId = 'approval-test'
-    const cfg = resolveConfig({})
+    const cfg = resolveConfig({ mcpBridge: false })
     const runs = new AcpRunStore()
     const logs: string[] = []
     const caller = new AbortController()

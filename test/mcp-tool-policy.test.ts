@@ -44,8 +44,11 @@ test('default mcpToolPolicy partitions DSH tools into lossless eager core, on-de
     assert.equal(res.mode, 'eager', `${name} should default to eager`)
   }
 
-  // Subagent routing -> replace (eager + replacedNative)
-  for (const name of ['subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message', 'list_subagent_models']) {
+  // Subagents and shell jobs -> replace (eager + replacedNative)
+  for (const name of [
+    'subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message', 'list_subagent_models',
+    'bash', 'job_output', 'job_list', 'job_kill',
+  ]) {
     const res = resolveToolExposure(name, effective)
     assert.equal(res.mode, 'eager', `${name} should default to eager`)
     assert.equal(res.replacedNative, true, `${name} should mark replacedNative`)
@@ -53,7 +56,7 @@ test('default mcpToolPolicy partitions DSH tools into lossless eager core, on-de
 
   // Overlapping native basics (including new ops_* file tools) -> off by default
   for (const name of [
-    'read', 'write', 'edit', 'glob', 'grep', 'bash', 'web_search', 'todo_write', 'ask_user_question',
+    'read', 'write', 'edit', 'glob', 'grep', 'web_search', 'todo_write', 'ask_user_question',
     'ops_inspect_local_file', 'ops_glob', 'ops_grep', 'ops_edit_file', 'ops_write_file', 'schedule_create',
   ]) {
     const res = resolveToolExposure(name, effective)
@@ -93,6 +96,8 @@ test('legacy mcpExposeOverlappingTools maps unset replace groups while explicit 
   assert.equal(resolveToolExposure('ops_read_pdf', mixed).mode, 'eager')
   assert.equal(resolveToolExposure('present', mixed).mode, 'off')
   assert.equal(resolveToolExposure('bash', mixed).mode, 'lazy')
+  const nativeShell = resolveConfig({ mcpToolPolicy: { replace: { shell_jobs: 'native' } } })
+  assert.equal(resolveToolExposure('bash', resolveEffectiveMcpToolPolicy(nativeShell.mcpToolPolicy)).mode, 'off')
 })
 
 test('validateMcpToolPolicyInput and validateConfigPatchInput validate, compact, and reject invalid inputs', () => {
@@ -208,7 +213,7 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
   const tools = (listed.result?.tools as Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>) ?? []
   assert.deepEqual(
     tools.map((x) => x.name),
-    ['mnemon_runtime_memory', 'subagent', DSH_DISCOVER_TOOLS_NAME, DSH_CALL_TOOL_NAME],
+    ['mnemon_runtime_memory', 'subagent', 'bash', DSH_DISCOVER_TOOLS_NAME, DSH_CALL_TOOL_NAME],
   )
   const memTool = tools.find((x) => x.name === 'mnemon_runtime_memory')!
   assert.equal(memTool.description, hostTools[0]!.description)
@@ -221,7 +226,7 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
   // 2. dsh_discover_tools returns 100% full schema & parameter descriptions for lazy tools
   const discovered = await rpcCall(spec.url, headers, 2, 'tools/call', {
     name: DSH_DISCOVER_TOOLS_NAME,
-    arguments: { names: ['workflow', 'bash'] },
+    arguments: { names: ['workflow', 'ops_edit_file'] },
   })
   assert.equal(discovered.result?.isError, false)
   const discJson = JSON.parse((discovered.result?.content as Array<{ text: string }>)[0]!.text) as {
@@ -232,7 +237,7 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
   assert.equal(discJson.tools[0]!.name, 'workflow')
   assert.equal(discJson.tools[0]!.description, longWorkflowDesc)
   assert.equal(discJson.tools[0]!.inputSchema.properties.script.description, longParamDesc)
-  assert.deepEqual(discJson.notFound, ['bash'])
+  assert.deepEqual(discJson.notFound, ['ops_edit_file'])
 
   // 3. dsh_discover_tools keyword query matches codex_image_generate
   const queried = await rpcCall(spec.url, headers, 3, 'tools/call', {
@@ -253,10 +258,10 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
   assert.equal(invoked.result?.isError, false)
   assert.deepEqual(calls, [{ name: 'workflow', args: { script: 'return 42' } }])
 
-  // 5. Disabled tools (`bash`, `ops_edit_file`) are rejected both via dsh_call_tool and direct call
+  // 5. Disabled tools are rejected both via dsh_call_tool and direct call
   const deniedViaGateway = await rpcCall(spec.url, headers, 5, 'tools/call', {
     name: DSH_CALL_TOOL_NAME,
-    arguments: { name: 'bash', arguments: { command: 'ls' } },
+    arguments: { name: 'ops_edit_file', arguments: { path: 'README.md' } },
   })
   assert.equal(deniedViaGateway.result?.isError, true)
 

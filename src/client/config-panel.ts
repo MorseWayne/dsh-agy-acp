@@ -66,7 +66,7 @@ export function baselineFromConfig(config: StatusSnapshot['config'] | undefined)
   const rawMode = config?.geoFenceMode
   const rawReviewProvider = config?.autoReviewProvider ?? ''
   return {
-    mcpBridge: Boolean(config?.mcpBridge),
+    mcpBridge: config?.mcpBridge ?? true,
     mcpToolPolicy: resolveEffectiveMcpToolPolicy(config?.mcpToolPolicy, config?.mcpExposeOverlappingTools),
     quotaAwareScheduling: Boolean(config?.quotaAwareScheduling),
     geoFenceMode: isGeoFenceMode(rawMode) ? rawMode : 'block',

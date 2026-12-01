@@ -234,12 +234,12 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     id: 'shell_jobs',
     kind: 'replace',
     label: '终端命令与后台任务',
-    description: '用 DSH 的 bash 与 job_* 替代 agy 原生 run_command 与 manage_task',
+    description: '用 DSH 的 bash 与 job_* 执行命令和管理后台任务。Git 需要 DSH 运行用户的作者信息或凭据助手时，选「DSH 替代」',
     nativeLabel: 'run_command / manage_task',
-    defaultMode: 'native',
+    defaultMode: 'replace',
     tools: ['bash', 'job_output', 'job_list', 'job_kill'],
     replacementGuidance:
-      'When executing shell commands or inspecting/stopping background command jobs, prefer `mcp_dsh-tools_bash` and `mcp_dsh-tools_job_*` instead of Antigravity\'s native `run_command` and `manage_task`.',
+      'Prefer `mcp_dsh-tools_bash` for shell commands and `mcp_dsh-tools_job_*` for background jobs. For Git commits and authenticated remote operations, use the available DSH bash tool in the project working directory so Git can use the identity and credential helper configured for the DSH runtime. Antigravity’s native shell may have an isolated account HOME.',
   },
   {
     id: 'planning_schedule',
@@ -583,7 +583,7 @@ export const MCP_TOOL_POLICY_PRESETS: readonly McpToolPolicyPreset[] = [
   {
     id: 'balanced',
     label: '省 Token 平衡（推荐）',
-    description: '核心记忆、交付与子代理直出，低频扩展按需发现，基础文件/终端保留 agy 原生',
+    description: '核心记忆与交付直出，子代理与终端优先使用 DSH，低频扩展按需发现',
     policy: {},
   },
   {

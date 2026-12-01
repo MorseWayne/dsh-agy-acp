@@ -217,7 +217,7 @@ export function resolveConfig(raw: Record<string, unknown> = {}): PluginConfig {
     autoReviewEffort: EFFORT_ID_RE.test(rawReviewEffort) ? rawReviewEffort : '',
     sessionIdleTtlMs: parseNumber(raw.sessionIdleTtlMs, 30 * 60_000, SESSION_IDLE_TTL_MIN_MS, SESSION_IDLE_TTL_MAX_MS),
     requestTimeoutMs: parseNumber(raw.requestTimeoutMs, 10 * 60_000, REQUEST_TIMEOUT_MIN_MS, REQUEST_TIMEOUT_MAX_MS),
-    mcpBridge: parseBool(raw.mcpBridge, false),
+    mcpBridge: parseBool(raw.mcpBridge, true),
     mcpExposeOverlappingTools: parseBool(raw.mcpExposeOverlappingTools, false),
     ...(mcpToolPolicy ? { mcpToolPolicy } : {}),
     ...(modelAccountRouting?.families || modelAccountRouting?.models ? { modelAccountRouting } : {}),
