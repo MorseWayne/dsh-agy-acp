@@ -1165,6 +1165,8 @@ export class AcpSessionPool extends EventEmitter {
           mcpServers,
         }
 
+        const canLoad = supportsSessionLoad(launched.initResult)
+
         // Prefer lightweight `session/resume` (no full history replay storm); fall back to `session/load`.
         if (supportsSessionResume(launched.initResult)) {
           const unsubResume = client.onSessionUpdate(persisted.acpSessionId, rememberMetadata)
@@ -1175,17 +1177,18 @@ export class AcpSessionPool extends EventEmitter {
             resumedVia = 'resume'
           } catch (resumeErr) {
             opening.signal.throwIfAborted()
-            if (!canReplaceUnrestorableSession(resumeErr)) throw resumeErr
+            const allowFallbackToLoad = canLoad && canFallbackFromResumeToLoad(resumeErr)
+            if (!canReplaceUnrestorableSession(resumeErr) && !allowFallbackToLoad) throw resumeErr
             bufferedLoadUpdates.clear()
             this.deps.log?.(
-              `ACP session/resume unavailable for "${key}"; ${supportsSessionLoad(launched.initResult) ? 'trying session/load' : 'starting a new session'}`,
+              `ACP session/resume unavailable for "${key}"; ${canLoad ? 'trying session/load' : 'starting a new session'}`,
             )
           } finally {
             unsubResume()
           }
         }
 
-        if (!sessionResult && supportsSessionLoad(launched.initResult)) {
+        if (!sessionResult && canLoad) {
           const unsubReplay = client.onSessionUpdate(persisted.acpSessionId, rememberMetadata)
           try {
             const loadRes: SessionLoadResult = await client.sessionLoad(resumePayload)
@@ -2189,6 +2192,15 @@ function canReplaceUnrestorableSession(err: unknown): boolean {
   // In particular, process exits, timeouts, internal errors and EROFS are not evidence of loss.
   return err.code === -32601 ||
     (err.code === -32002 && /^ACP RPC error \(-32002\): (?:session not found|unknown session)(?:\s*[:.]|$)/i.test(err.message))
+}
+
+function canFallbackFromResumeToLoad(err: unknown): boolean {
+  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isGeoUnsupportedError(err)) return false
+  // agy `session/resume` checks only its local summary store and returns -32603 directing callers
+  // to retry via `session/load`, which checks trajectory storage and distinguishes missing (-32002)
+  // from operational failures (such as EROFS).
+  return err.code === -32603 &&
+    /^ACP RPC error \(-32603\): Failed to read session [^\r\n]+;\s*retry,\s*or load it with session\/load\b/i.test(err.message)
 }
 
 function restoredSessionResult(result: SessionLoadResult | SessionResumeResult, sessionId: string): SessionNewResult {

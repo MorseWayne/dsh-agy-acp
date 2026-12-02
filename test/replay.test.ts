@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -210,3 +210,112 @@ for (const [fixture, via, title] of [['resume', 'resume', 'resumed title'], ['re
     assert.equal(created, !via); assert.equal(session.acpSessionId, via ? 'saved' : 'fresh')
   })
 }
+
+test('session/resume -32603 load-fallback directive recovers via session/load, replaces only missing sessions, and preserves bindings on operational errors', { timeout: 10_000 }, async t => {
+  const initExpect = {
+    id: 1,
+    method: 'initialize',
+    params: {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'dsh-agy-acp', version: '$version' },
+    },
+  }
+  const resumeReadError = {
+    code: -32603,
+    message: 'Failed to read session saved; retry, or load it with session/load',
+  }
+
+  async function runScenario(
+    rows: Array<Record<string, unknown>>,
+    expectResult:
+      | { via: 'load' | undefined; acpSessionId: string; title?: string; created: boolean }
+      | { error: RegExp; preservedId: string },
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), 'acp-resume-fallback-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const scriptPath = join(dir, 'script.ndjson')
+    writeFileSync(scriptPath, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+    const policy = { ...fakeHost.readPolicy('restore'), workspaceRoot: dir }
+    const sessionIndex = new SessionIndex({ filePath: join(dir, 'index.json') })
+    sessionIndex.upsert({
+      dshSessionKey: 'restore',
+      acpSessionId: 'saved',
+      accountId: FIXTURE_ACCOUNT_ID,
+      cwd: dir,
+      policyFingerprint: policyKey(policy),
+    })
+    const pool = new AcpSessionPool({
+      ...fakeHost,
+      accountProvider: createFixtureAccountProvider(),
+      readPolicy: () => policy,
+      getConfig: () => resolveConfig({ enabled: true }),
+      resolveBin: () => process.execPath,
+      prepareArgv: async () => [process.execPath, file('peer.mjs'), scriptPath],
+      sessionIndex,
+    })
+    t.after(() => pool.dispose())
+
+    if ('error' in expectResult) {
+      await assert.rejects(pool.getOrCreateSession('restore', dir), expectResult.error)
+      assert.equal(sessionIndex.get('restore')?.acpSessionId, expectResult.preservedId)
+      return
+    }
+    const { session, created } = await pool.getOrCreateSession('restore', dir)
+    assert.equal(session.resumedVia, expectResult.via)
+    assert.equal(session.title, expectResult.title)
+    assert.equal(created, expectResult.created)
+    assert.equal(session.acpSessionId, expectResult.acpSessionId)
+    assert.equal(sessionIndex.get('restore')?.acpSessionId, expectResult.acpSessionId)
+  }
+
+  // 1. Summary store miss on session/resume -> falls back to session/load -> restores natively.
+  await runScenario([
+    { expect: initExpect },
+    { emit: { id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } } },
+    { expect: { id: 2, method: 'session/resume', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { method: 'session/update', params: { sessionId: 'saved', update: { sessionUpdate: 'session_info_update', title: 'discarded title' } } } },
+    { emit: { id: 2, error: resumeReadError } },
+    { expect: { id: 3, method: 'session/load', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { method: 'session/update', params: { sessionId: 'saved', update: { sessionUpdate: 'session_info_update', title: 'loaded title' } } } },
+    { emit: { id: 3, result: {} } },
+  ], { via: 'load', acpSessionId: 'saved', title: 'loaded title', created: false })
+
+  // 2. Unpersisted session (e.g. confined workspace-write) -> session/resume -32603 -> session/load -32002 -> fresh session/new.
+  await runScenario([
+    { expect: initExpect },
+    { emit: { id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } } },
+    { expect: { id: 2, method: 'session/resume', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 2, error: resumeReadError } },
+    { expect: { id: 3, method: 'session/load', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 3, error: { code: -32002, message: 'Session not found: saved' } } },
+    { expect: { id: 4, method: 'session/new', params: { cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 4, result: { sessionId: 'fresh' } } },
+  ], { via: undefined, acpSessionId: 'fresh', title: undefined, created: true })
+
+  // 3. Operational failure on fallback session/load (EROFS) -> rejects and preserves existing binding.
+  await runScenario([
+    { expect: initExpect },
+    { emit: { id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } } },
+    { expect: { id: 2, method: 'session/resume', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 2, error: resumeReadError } },
+    { expect: { id: 3, method: 'session/load', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 3, error: { code: -32603, message: 'EROFS: read-only file system during session/load' } } },
+  ], { error: /EROFS/, preservedId: 'saved' })
+
+  // 4. Peer without session/load support -> does NOT replace binding on -32603 resume directive.
+  await runScenario([
+    { expect: initExpect },
+    { emit: { id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: { resume: {} } } } } },
+    { expect: { id: 2, method: 'session/resume', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 2, error: resumeReadError } },
+  ], { error: /Failed to read session saved/, preservedId: 'saved' })
+
+  // 5. Unrelated -32603 on session/resume (e.g. EROFS) -> does NOT fall back to session/load or session/new.
+  await runScenario([
+    { expect: initExpect },
+    { emit: { id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } } },
+    { expect: { id: 2, method: 'session/resume', params: { sessionId: 'saved', cwd: '$workspace', mcpServers: [] } } },
+    { emit: { id: 2, error: { code: -32603, message: 'EROFS: read-only file system during session/resume' } } },
+  ], { error: /EROFS/, preservedId: 'saved' })
+})
