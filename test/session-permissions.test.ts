@@ -351,7 +351,8 @@ test('an old read-only denial and a new auto approval requirement both survive a
   const unexpected = async () => assert.fail('a read-only turn cannot acquire execute permission')
   assert.deepEqual(await decidePermission(req('execute'), () => auto, unexpected, signal(), ro), outcome('no'))
   let asks = 0
-  assert.deepEqual(await decidePermission(req('edit', ['src/example']), () => auto, async () => {
+  // Workspace-write allows local delete under process sandbox, while auto requires review/approval.
+  assert.deepEqual(await decidePermission(req('delete', ['src/example']), () => auto, async () => {
     asks++
     return 'rejected'
   }, signal(), ws), outcome('no'))

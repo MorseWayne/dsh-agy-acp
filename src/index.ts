@@ -48,6 +48,7 @@ import { formatAgyStatusReport, runAgyDoctor } from './runtime/doctor.ts'
 import { EgressGuard } from './runtime/egress-guard.ts'
 import { AgyInstaller } from './runtime/env-setup.ts'
 import { hostPermissions, type QuestionService, type SessionAgent } from './runtime/host-permissions.ts'
+import { createNativeAutoReviewer } from './runtime/native-auto-review.ts'
 import { SessionPolicyChangedError } from './runtime/permission-manager.ts'
 import { SessionIndex } from './runtime/session-index.ts'
 import { AcpSessionPool } from './runtime/session-pool.ts'
@@ -99,12 +100,29 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   const loaded = configStore.load()
   let cfg = resolveConfig({ ...baseCfg, ...loaded.patch })
 
+  const llm = ctx.get('llm') as DshLlmServiceLike | undefined
+  const nativeAutoReviewer =
+    typeof llm?.stream === 'function'
+      ? createNativeAutoReviewer({
+          stream: (options) => llm.stream!(options),
+          getFallbackRoute: () => ({
+            provider: PROVIDER_ID,
+            model: cfg.autoReviewModel.trim() || cfg.defaultModel.trim(),
+          }),
+          log,
+        })
+      : undefined
+
   let questions: QuestionService | undefined
   ctx.inject(['userQuestions'], sub => {
     questions = sub.get('userQuestions') as QuestionService | undefined
     return () => { questions = undefined }
   })
-  const permissions = hostPermissions(ctx as unknown as Parameters<typeof hostPermissions>[0], () => questions)
+  const permissions = hostPermissions(
+    ctx as unknown as Parameters<typeof hostPermissions>[0],
+    () => questions,
+    nativeAutoReviewer,
+  )
   let bridgeTools: DshToolsServiceLike | undefined
   const bridges = new Map<string, ReverseMcpBridge>()
   let archivedBridgeCalls = 0
@@ -322,7 +340,6 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     }
   }
 
-  const llm = ctx.get('llm') as DshLlmServiceLike | undefined
   const listReviewProviders = (): ReviewProviderOption[] => {
     const raw = llm?.listProviders?.() ?? []
     const seen = new Set<string>()

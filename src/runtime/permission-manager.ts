@@ -118,12 +118,76 @@ const SINGLE_PATH_KEYS = new Set([
   'dest',
 ])
 
+const READ_SINGLE_PATH_KEYS = new Set([
+  ...SINGLE_PATH_KEYS,
+  'DirectoryPath',
+  'SearchPath',
+  'SearchDirectory',
+  'directory',
+  'dir',
+])
+
 const MULTI_PATH_KEYS = new Set([
   'files',
   'paths',
   'targets',
   'file_paths',
   'filePaths',
+])
+
+const SAFE_READ_META_KEYS = new Set([
+  'StartLine',
+  'EndLine',
+  'offset',
+  'limit',
+  'line',
+  'start_line',
+  'end_line',
+  'ByteOffset',
+  'Query',
+  'query',
+  'Pattern',
+  'pattern',
+  'IncludePattern',
+  'ExcludePattern',
+  'Includes',
+  'Excludes',
+  'Extensions',
+  'Regex',
+  'IsRegex',
+  'CaseSensitive',
+  'CaseInsensitive',
+  'FixedStrings',
+  'MatchPerLine',
+  'MaxResults',
+  'MaxDepth',
+  'IncludeHidden',
+  'Description',
+  'description',
+  'toolSummary',
+  'WaitForPreviousTools',
+])
+
+const WEB_TOOL_NAME_RE = /^(?:search_web|web_search|web_fetch|fetch_url|read_url|read_url_content|browse|browser_)/i
+
+const SENSITIVE_PATH_SEGMENTS = new Set([
+  '.git',
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
 ])
 
 const SAFE_EDIT_META_KEYS = new Set([
@@ -172,10 +236,15 @@ function isValidPathString(v: unknown): v is string {
   return typeof v === 'string' && v.trim() !== '' && !v.includes('\0')
 }
 
-function extractPathsFromObject(obj: Record<string, unknown>, out: string[]): boolean {
+function extractPathsFromObject(
+  obj: Record<string, unknown>,
+  out: string[],
+  safeMetaKeys: ReadonlySet<string> = SAFE_EDIT_META_KEYS,
+  singlePathKeys: ReadonlySet<string> = SINGLE_PATH_KEYS,
+): boolean {
   for (const [key, val] of Object.entries(obj)) {
     if (val === undefined) continue
-    if (SINGLE_PATH_KEYS.has(key)) {
+    if (singlePathKeys.has(key)) {
       if (!isValidPathString(val)) return false
       out.push(val)
       continue
@@ -189,7 +258,7 @@ function extractPathsFromObject(obj: Record<string, unknown>, out: string[]): bo
           const itemRec = asRecord(item)
           if (!itemRec) return false
           const before = out.length
-          if (!extractPathsFromObject(itemRec, out) || out.length === before) return false
+          if (!extractPathsFromObject(itemRec, out, safeMetaKeys, singlePathKeys) || out.length === before) return false
         }
       }
       continue
@@ -197,7 +266,7 @@ function extractPathsFromObject(obj: Record<string, unknown>, out: string[]): bo
     if (key === 'Target' && typeof obj.Replacement === 'string') {
       continue
     }
-    if (SAFE_EDIT_META_KEYS.has(key)) {
+    if (safeMetaKeys.has(key)) {
       continue
     }
     if (SUSPICIOUS_PATH_OR_PATCH_KEY_RE.test(key)) {
@@ -228,10 +297,37 @@ export function extractEditTargets(req: RequestPermissionParams): string[] | nul
     if (src === undefined) continue
     const rec = asRecord(src)
     if (!rec) return null
-    if (!extractPathsFromObject(rec, targets)) return null
+    if (!extractPathsFromObject(rec, targets, SAFE_EDIT_META_KEYS, SINGLE_PATH_KEYS)) return null
   }
 
   if (targets.length === 0) return null
+  return Array.from(new Set(targets))
+}
+
+/**
+ * Fail-closed extraction of file/directory targets for read/search requests.
+ * Returns `null` if any source is malformed or contains unparsed path/patch keys; returns `[]` if no explicit path was supplied.
+ */
+export function extractReadTargets(req: RequestPermissionParams): string[] | null {
+  const targets: string[] = []
+  const tc = req.toolCall
+
+  if (tc.locations !== undefined) {
+    if (!Array.isArray(tc.locations)) return null
+    for (const loc of tc.locations) {
+      const rec = asRecord(loc)
+      if (!rec || !isValidPathString(rec.path)) return null
+      targets.push(rec.path)
+    }
+  }
+
+  for (const src of [tc.rawInput, tc.args]) {
+    if (src === undefined) continue
+    const rec = asRecord(src)
+    if (!rec) return null
+    if (!extractPathsFromObject(rec, targets, SAFE_READ_META_KEYS, READ_SINGLE_PATH_KEYS)) return null
+  }
+
   return Array.from(new Set(targets))
 }
 
@@ -304,7 +400,7 @@ function resolveRealPath(targetPath: string, baseDir?: string): string | null {
   return normalizePathCase(finalPath)
 }
 
-function isWithinRoots(targets: readonly string[], workspaceRoot: string, additionalRoots?: readonly string[]): boolean {
+export function isWithinRoots(targets: readonly string[], workspaceRoot: string, additionalRoots?: readonly string[]): boolean {
   const resolvedRoots: string[] = []
   for (const root of [workspaceRoot, ...(additionalRoots ?? [])]) {
     const realRoot = resolveRealPath(path.resolve(root))
@@ -321,6 +417,40 @@ function isWithinRoots(targets: readonly string[], workspaceRoot: string, additi
       return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
     })
   })
+}
+
+/**
+ * Fail-closed check whether any resolved target path touches a sensitive segment (e.g. `.git/`, `.ssh/`,
+ * shell RC files, or credential dotfiles) relative to the authorized workspace roots.
+ */
+export function hasSensitiveTargetInRoots(
+  targets: readonly string[],
+  workspaceRoot: string,
+  additionalRoots?: readonly string[],
+): boolean {
+  const resolvedRoots: string[] = []
+  for (const root of [workspaceRoot, ...(additionalRoots ?? [])]) {
+    const realRoot = resolveRealPath(path.resolve(root))
+    if (!realRoot) return true
+    resolvedRoots.push(realRoot)
+  }
+  if (resolvedRoots.length === 0) return true
+
+  for (const target of targets) {
+    const realTarget = resolveRealPath(target, workspaceRoot)
+    if (!realTarget) return true
+    const matchingRoot = resolvedRoots.find((root) => {
+      const rel = path.relative(root, realTarget)
+      return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
+    })
+    if (!matchingRoot) return true
+    const rel = path.relative(matchingRoot, realTarget)
+    const segments = rel.split(/[\\/]+/).filter(Boolean)
+    for (const seg of segments) {
+      if (SENSITIVE_PATH_SEGMENTS.has(seg.toLowerCase())) return true
+    }
+  }
+  return false
 }
 
 function firstString(obj: Record<string, unknown> | null, keys: readonly string[]): string | undefined {
@@ -807,16 +937,75 @@ export function formatApprovalReason(req: RequestPermissionParams): string {
   return lines.join('\n')
 }
 
+export type NativeAutoReviewResult =
+  | { readonly decision: 'allow'; readonly risk: 'low' | 'medium' }
+  | { readonly decision: 'deny'; readonly risk: 'medium' | 'high'; readonly reason?: string }
+  | { readonly decision: 'error'; readonly reason: string }
+
+export type NativeAutoReviewer = (
+  req: RequestPermissionParams,
+  policy: SessionPolicy,
+  signal: AbortSignal,
+) => Promise<NativeAutoReviewResult>
+
 export interface DecidePermissionOptions {
   /** True only when this plugin attached its own `dsh-tools` reverse MCP bridge to the ACP session. */
   hasReverseMcpBridge?: boolean
+  /** Optional LLM auto-reviewer used for native ACP permission requests under DSH `auto` preset. */
+  autoReview?: NativeAutoReviewer
 }
+
+function hasSecurityWarning(req: RequestPermissionParams): boolean {
+  return req.options.some((o) => Boolean(extractSecurityWarning(o)))
+}
+
+function hasUrlField(req: RequestPermissionParams): boolean {
+  for (const src of [req.toolCall.rawInput, req.toolCall.args]) {
+    const rec = asRecord(src)
+    if (!rec) continue
+    for (const [key, val] of Object.entries(rec)) {
+      if (val !== undefined && val !== null && /(?:url|uri|href|endpoint)/i.test(key)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function isSafeAutoWorkspaceRead(req: RequestPermissionParams, p: SessionPolicy): boolean {
+  const kind = req.toolCall.kind
+  if (kind !== 'read' && kind !== 'search') return false
+  if (hasSecurityWarning(req)) return false
+  if (WEB_TOOL_NAME_RE.test(req.toolCall.name?.trim() ?? '')) return false
+  if (hasUrlField(req)) return false
+  const targets = extractReadTargets(req)
+  if (targets === null) return false
+  if (kind === 'read' && targets.length === 0) return false
+  if (targets.length === 0) return true
+  return (
+    isWithinRoots(targets, p.workspaceRoot, p.additionalWritableRoots) &&
+    !hasSensitiveTargetInRoots(targets, p.workspaceRoot, p.additionalWritableRoots)
+  )
+}
+
+function isSafeAutoWorkspaceEdit(req: RequestPermissionParams, p: SessionPolicy): boolean {
+  if (req.toolCall.kind !== 'edit') return false
+  if (hasSecurityWarning(req)) return false
+  const targets = extractEditTargets(req)
+  if (!targets) return false
+  return (
+    isWithinRoots(targets, p.workspaceRoot, p.additionalWritableRoots) &&
+    !hasSensitiveTargetInRoots(targets, p.workspaceRoot, p.additionalWritableRoots)
+  )
+}
+
+type PermissionDisposition = 'allow' | 'auto-review' | 'ask' | 'deny'
 
 function disposition(
   p: SessionPolicy,
   req: RequestPermissionParams,
   opts?: DecidePermissionOptions,
-): 'allow' | 'ask' | 'deny' {
+): PermissionDisposition {
   // Reverse MCP calls to this plugin's own attached `dsh-tools` server are delegated back into
   // DSH's native tool-call pipeline, which enforces the live preset, auto-review, sandbox policy,
   // guards, and approval chain. Auto-allowing at the ACP layer avoids redundant double-approval
@@ -825,7 +1014,15 @@ function disposition(
     return 'allow'
   }
   const kind = req.toolCall.kind
-  if (p.preset === 'auto') return 'ask' // native ACP calls do not pass through tools/pre-execute
+  if (p.preset === 'auto') {
+    if (p.mode === 'danger-full-access') {
+      if (isSafeAutoWorkspaceRead(req, p) || isSafeAutoWorkspaceEdit(req, p)) {
+        return 'allow'
+      }
+      return 'auto-review'
+    }
+    return 'ask'
+  }
   if (kind === 'read' || kind === 'search') return 'allow'
   if (p.mode === 'read-only') return 'deny'
   if (p.mode === 'danger-full-access' && p.preset === 'danger-full-access' && p.approval === 'never') return 'allow'
@@ -855,6 +1052,23 @@ function disposition(
     }
   }
   return 'ask'
+}
+
+function combineDispositions(a: PermissionDisposition, b: PermissionDisposition): PermissionDisposition {
+  if (a === 'deny' || b === 'deny') return 'deny'
+  if (a === 'ask' || b === 'ask') return 'ask'
+  if (a === 'auto-review' || b === 'auto-review') return 'auto-review'
+  return 'allow'
+}
+
+function formatAutoReviewPrefix(verdict: Exclude<NativeAutoReviewResult, { decision: 'allow' }>): string {
+  if (verdict.decision === 'deny') {
+    const riskLabel = verdict.risk === 'high' ? '高风险' : '中风险'
+    return verdict.reason
+      ? `🤖 自动审批未通过（${riskLabel}）: ${verdict.reason}`
+      : `🤖 自动审批未通过（${riskLabel}），需人工确认`
+  }
+  return `🤖 自动审批不可用，已转人工确认: ${verdict.reason}`
 }
 
 export async function decidePermission(
@@ -892,10 +1106,34 @@ export async function decidePermission(
     if (!allow) return denied()
     const action = disposition(p, req, opts)
     const launchAction = launchPolicy ? disposition(launchPolicy, req, opts) : action
-    if (action === 'deny' || launchAction === 'deny') return denied()
-    if (action === 'ask' || launchAction === 'ask') {
-      if (p.approval !== 'ask' || (launchAction === 'ask' && launchPolicy?.approval === 'never')) return denied()
-      const reason = formatApprovalReason(req)
+    let effective = combineDispositions(action, launchAction)
+    let reviewPrefix: string | undefined
+
+    if (effective === 'auto-review') {
+      if (!opts?.autoReview) {
+        effective = 'ask'
+      } else {
+        const verdict = await opts.autoReview(req, p, signal).catch((err: unknown): NativeAutoReviewResult => ({
+          decision: 'error',
+          reason: err instanceof Error ? err.message : String(err),
+        }))
+        if (signal.aborted || policyKey(readPolicy()) !== policyKey(p)) return denied()
+        if (verdict.decision === 'allow') {
+          effective = 'allow'
+        } else {
+          reviewPrefix = formatAutoReviewPrefix(verdict)
+          effective = 'ask'
+        }
+      }
+    }
+
+    if (effective === 'deny') return denied()
+    if (effective === 'ask') {
+      const blockedByLaunchNever =
+        launchPolicy?.approval === 'never' && (launchAction === 'ask' || launchAction === 'auto-review')
+      if (p.approval !== 'ask' || blockedByLaunchNever) return denied()
+      const baseReason = formatApprovalReason(req)
+      const reason = reviewPrefix ? `${reviewPrefix}\n\n${baseReason}` : baseReason
       if (await ask(reason) !== 'allowed-once') return denied()
     }
     return !signal.aborted && policyKey(readPolicy()) === policyKey(p)
