@@ -46,7 +46,8 @@ test('default mcpToolPolicy partitions DSH tools into lossless eager core, on-de
 
   // Subagents and shell jobs -> replace (eager + replacedNative)
   for (const name of [
-    'subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message', 'list_subagent_models',
+    'subagent', 'smart_subagent', 'reviewed_subagent', 'subagent_fork', 'list_agents', 'wait_agent',
+    'send_message', 'list_subagent_models', 'team_route_delegate', 'team_route_status', 'team_route_cancel',
     'bash', 'job_output', 'job_list', 'job_kill',
   ]) {
     const res = resolveToolExposure(name, effective)

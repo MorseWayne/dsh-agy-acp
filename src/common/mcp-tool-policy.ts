@@ -179,14 +179,19 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     defaultMode: 'replace',
     tools: [
       'subagent',
+      'smart_subagent',
+      'reviewed_subagent',
       'subagent_fork',
       'list_agents',
       'wait_agent',
       'send_message',
       'list_subagent_models',
+      'team_route_delegate',
+      'team_route_status',
+      'team_route_cancel',
     ],
     replacementGuidance:
-      'When host instructions (such as task-category model routing or Agent Teams) direct you to delegate or coordinate via `subagent`, `subagent_fork`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies and cross-provider models take effect.',
+      'When host instructions (such as task-category model routing, smart routing, or Agent Teams) direct you to delegate or coordinate via `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `team_route_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_smart_subagent` or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies and cross-provider models take effect.',
   },
   {
     id: 'web_search',
