@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.2.0] - 2026-12-02
+
+### Added
+
+- Added an LLM auto-reviewer (`src/runtime/native-auto-review.ts`) for native Antigravity ACP permission requests in `auto` (`danger-full-access`) mode, reusing DSH's `purpose: 'auto-review'` routing (`autoReviewProvider`, `autoReviewModel`, `autoReviewEffort`) with strict fail-closed JSON risk classification (`low` / `medium` / `high`) and role-isolated session context.
+- Added zero-latency workspace fast-path approval in `auto` mode for ordinary local reads, searches, and edits strictly confined to resolved workspace roots (excluding sensitive paths, symlinks escaping the workspace, web/URL requests, and requests carrying `agy.security.warning`). Non-fast-path operations (`execute`, `delete`, `move`, outside-workspace access, sensitive targets, or upstream warnings) go through LLM auto-review and fall back to user confirmation (or deny when `approval: 'never'`) with the reviewer's rationale when not approved.
+
 ## [2.1.0] - 2026-12-02
 
 ### Added
