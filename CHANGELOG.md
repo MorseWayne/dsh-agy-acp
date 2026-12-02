@@ -2,6 +2,16 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.1.0] - 2026-12-02
+
+### Added
+
+- Exposed `smart_subagent`, `reviewed_subagent`, and routed delegation tools (`team_route_delegate`, `team_route_status`, `team_route_cancel`) in the eager `subagents` reverse MCP group and updated bridge guidance accordingly.
+
+### Fixed
+
+- When `session/resume` fails with `agy`'s `-32603` read error directing callers to use `session/load`, the session pool now falls back to `session/load` when supported: existing trajectories restore natively, genuinely missing sessions (`-32002`) rotate to a fresh session with digest continuity, and operational errors (such as `EROFS`) preserve the original binding.
+
 ## [2.0.1] - 2026-12-01
 
 ### Changed
