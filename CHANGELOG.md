@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.2.1] - 2026-12-03
+
+### Changed
+
+- Serve cached model menus immediately and coalesce background refreshes after a 30-minute menu window. Request discovery keeps its five-minute freshness window; manual refresh and strict account routing retain their validation behavior.
+- Tag model catalog launches with their source and report auxiliary call purpose, duration, and outcome without logging raw cancellation reasons or prompt content.
+
 ## [2.2.0] - 2026-12-02
 
 ### Added

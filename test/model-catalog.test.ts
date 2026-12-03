@@ -1,5 +1,6 @@
 import { fixtureSession } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -437,7 +438,10 @@ test('automatic menu probes eligible accounts, caches independently and updates 
   assert.deepEqual(calls('session/new'), ['a', 'b'], 'failed account is in backoff; no duplicate probes')
 
   rmSync(marker)
+  const recovered = once(pool, 'models-updated')
   t.mock.timers.tick(5_000)
+  assert.deepEqual((await adapter.listModels(PROVIDER_ID)).map(model => model.id), [neon, carbon], 'menu does not wait for in-flight recovery')
+  await recovered
   assert.deepEqual((await adapter.listModels(PROVIDER_ID)).map(model => model.id), [neon, carbon, hydrogen])
   assert.deepEqual(calls('session/new'), ['a', 'b', 'b'], 'retry only the stale account')
   assert.deepEqual((await adapter.resolveModel(PROVIDER_ID, neon)).reasoning?.efforts.map(e => e.id), ['low', 'high'])
@@ -463,8 +467,9 @@ test('automatic menu probes eligible accounts, caches independently and updates 
   assert.deepEqual(menuIds(pool), [neon, carbon, hydrogen], 'a warm refresh failure retains last-known-good entries')
   assert.deepEqual(calls('session/new'), ['a', 'b', 'b', 'a', 'b'])
   rmSync(marker)
+  const recoveredAfterForce = once(pool, 'models-updated')
   t.mock.timers.tick(5_000)
-  await adapter.listModels(PROVIDER_ID)
+  await recoveredAfterForce
   assert.deepEqual(calls('session/new'), ['a', 'b', 'b', 'a', 'b', 'b'], 'a failure in a forced refresh overrides that account’s old freshness')
   assert.equal(pool.getStatus().lastError, null)
 

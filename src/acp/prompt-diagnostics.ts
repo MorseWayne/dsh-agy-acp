@@ -13,6 +13,11 @@ const STOP_REASONS = new Set(['end_turn', 'stop', 'max_tokens', 'max_turn_reques
 export function normalizeStopReason(value: unknown): string {
   return typeof value === 'string' && STOP_REASONS.has(value) ? value : 'unknown'
 }
+const AUXILIARY_PURPOSES = new Set(['auto-review', 'session-title', 'compaction', 'timeline-report'])
+export function diagnosticAuxiliaryPurpose(purpose?: string): string {
+  return purpose && AUXILIARY_PURPOSES.has(purpose) ? purpose : 'other'
+}
+
 const PRESETS = new Set(['read-only', 'workspace-write', 'danger-full-access', 'custom', 'auto'])
 // A syntactically valid slug can itself be a credential, title or filename. Preserve only
 // generated UUIDs/short run IDs and recognized model vocabulary; fingerprint arbitrary labels.

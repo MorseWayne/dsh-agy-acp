@@ -53,6 +53,54 @@ test('picker recovers after a cold probe failure; expired reads keep the last ca
   assert.equal(updates, 2, 'unchanged healthy metadata must not retrigger host discovery')
 })
 
+test('warm menu reads avoid the request TTL and coalesce a non-blocking background refresh', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const holding = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<void>()
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: createFixtureAccountProvider(), getConfig: resolveConfig,
+    resolveBin: () => process.execPath,
+    async prepareArgv() {
+      launches++
+      if (launches === 3) {
+        entered.resolve()
+        await holding.promise
+        throw new Error('background failure')
+      }
+      return [process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))]
+    },
+    log: line => logs.push(line),
+  })
+  let launches = 0
+  const logs: string[] = []
+  t.after(() => { holding.resolve(); pool.dispose() })
+  const adapter = new AcpAdapter({ getConfig: resolveConfig, pool, runs: new AcpRunStore() })
+  const menu = () => adapter.listModels(PROVIDER_ID)
+  const initial = await menu()
+  assert.ok(initial.length > 0)
+  assert.equal(launches, 1)
+  assert.match(logs.at(-1) ?? '', /source=menu$/)
+
+  now += 5 * 60_000 + 1
+  assert.deepEqual(await menu(), initial)
+  assert.equal(launches, 1, 'a warm menu does not launch a process at the request TTL')
+  await adapter.resolveModel(PROVIDER_ID, initial[0]!.id)
+  assert.equal(launches, 2, 'request preflight retains the shorter TTL')
+  assert.match(logs.at(-1) ?? '', /source=request$/)
+
+  now += 30 * 60_000 + 1
+  assert.deepEqual(await menu(), initial)
+  await entered.promise
+  assert.deepEqual(await Promise.all([menu(), menu()]), [initial, initial])
+  assert.equal(launches, 3)
+  const inFlight = pool.refreshModels()
+  holding.resolve()
+  assert.ok((await inFlight).length > 0)
+  assert.match(pool.getStatus().lastError ?? '', /background failure/)
+  assert.deepEqual(await menu(), initial, 'a failed background refresh preserves the last good menu')
+  assert.equal(launches, 3, 'menu honors existing backoff after a failure')
+})
+
 test('formatCatalogProbeError classifies failure causes clearly without leaking secrets', () => {
   assert.match(formatCatalogProbeError(new Error('agy binary not found')), /未找到 agy 可执行文件/)
   assert.match(formatCatalogProbeError(new Error('refusing unconfined startup')), /宿主只读沙箱不可用/)

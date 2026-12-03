@@ -169,11 +169,11 @@ test('an explicit ambient host can refresh quota alongside isolated managed acco
   assert.equal(usageLaunches, 3)
   assert.equal(pool.getStatus().accounts.find(a => a.id === 'managed-a')?.quota?.groups[0]?.name, 'managed-a')
 
-  // Ambiguous ambient credential stores still block quota reads.
+  // 显式声明该账号不使用 SSH 文件存储或私有 D-Bus，避免继承测试进程的登录环境。
   const mixedPool = new MultiAccountPool({
     accounts: [
       { id: 'default', label: 'Configured host', source: 'host' },
-      { id: 'unisolated-host', homeDir: path.resolve('fake-unisolated') },
+      { id: 'unisolated-host', homeDir: path.resolve('fake-unisolated'), env: { SSH_CONNECTION: '', DBUS_SESSION_BUS_ADDRESS: '' } },
     ],
   })
   t.after(() => mixedPool.dispose())

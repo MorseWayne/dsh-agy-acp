@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
-import { PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
+import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
 import { resolveModelAccountRoute } from '../common/account-routing.ts'
 import { isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
@@ -113,6 +113,7 @@ export interface ManagedAcpSession {
 }
 
 export interface AuxiliaryPromptParams {
+  purpose?: string
   sessionKey?: string
   model?: string
   effort?: string
@@ -141,9 +142,16 @@ interface AccountModelCatalog {
   windows: Map<string, number>
 }
 
+type CatalogRefreshSource = 'menu' | 'request' | 'runtime' | 'retry'
+type CatalogProbeSource = CatalogRefreshSource | 'manual' | 'account-verification' | 'enterprise-login'
+const CATALOG_TTL_MS = 5 * 60_000
+// 菜单只展示模型；较短的请求预检时效不受这个展示窗口影响。
+const CATALOG_MENU_TTL_MS = 30 * 60_000
+
 interface MenuObservation {
   catalog: ModelCatalog
   expiresAt: number
+  menuRefreshAt: number
   initResult?: InitializeResult
   tier: string | null
 }
@@ -614,11 +622,11 @@ export class AcpSessionPool extends EventEmitter {
     const enabled = this.accountStates().filter(a => a.enabled)
     if (!this.isStrictModelRoute(model) && enabled.length === 1 && enabled[0]?.id === accountId) {
       // Cold single-account preparation may share the existing constrained menu probe.
-      await this.refreshModels(undefined, signal)
+      await this.refreshModels(undefined, signal, 'request')
     } else {
       // Strict routing must never refresh capabilities under a different account.
       const runSignal = signal ? AbortSignal.any([this.lifetime.signal, signal]) : this.lifetime.signal
-      await this.probeCatalog(undefined, this.catalogGeneration, { accountId, model }, runSignal)
+      await this.probeCatalog(undefined, this.catalogGeneration, { accountId, model }, 'request', runSignal)
     }
     signal?.throwIfAborted()
     this.assertModelAccountAvailable(model)
@@ -932,6 +940,7 @@ export class AcpSessionPool extends EventEmitter {
     signal: AbortSignal,
     onPermission?: (r: RequestPermissionParams) => Promise<RequestPermissionResult>,
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
+    source?: CatalogProbeSource,
   ): Promise<{ client: AcpClient; initResult: InitializeResult }> {
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const bin = typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin
@@ -962,7 +971,7 @@ export class AcpSessionPool extends EventEmitter {
     signal.addEventListener('abort', stop, { once: true })
     try {
       try { client.start() } catch (err) { temp.cleanup(); throw err }
-      this.deps.log?.(`ACP started for "${policy.sessionId}" (pid=${client.pid}, executable=${argv[0]})`)
+      this.deps.log?.(`ACP started for "${policy.sessionId}" (pid=${client.pid}, executable=${argv[0]})${source ? ` source=${source}` : ''}`)
       const initResult = await client.initialize()
       if (business) await client.authenticate('oauth-business')
       signal.throwIfAborted()
@@ -1361,6 +1370,29 @@ export class AcpSessionPool extends EventEmitter {
    * Never enters `this.sessions`, refuses all permissions, enforces `mode=default`, and cleans up immediately.
    */
   async runAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
+    if (!this.deps.log) return this.executeAuxiliaryPrompt(params)
+    const purpose = diagnosticAuxiliaryPurpose(params.purpose)
+    const startedAt = performance.now()
+    const report = (outcome: string, stopReason?: string) => {
+      logDiagnostic(this.deps.log, `ACP auxiliary ${JSON.stringify({ purpose, outcome,
+        elapsedMs: Math.round(performance.now() - startedAt), ...(stopReason ? { stopReason } : {}) })}`)
+    }
+    try {
+      const result = await this.executeAuxiliaryPrompt(params)
+      const outcome = result.stopReason === 'cancelled' || result.stopReason === 'aborted' ? 'peer-cancelled'
+        : result.stopReason === 'end_turn' || result.stopReason === 'stop' ? 'completed' : 'unexpected-stop'
+      report(outcome, result.stopReason)
+      return result
+    } catch (err) {
+      const outcome = params.signal?.aborted ? (params.signal.reason?.name === 'TimeoutError' ? 'caller-timeout' : 'caller-cancelled')
+        : this.lifetime.signal.aborted ? 'pool-disposed'
+          : err instanceof AcpTimeoutError ? 'acp-timeout' : 'failed'
+      report(outcome)
+      throw err
+    }
+  }
+
+  private async executeAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
     if (this.disposed) throw new Error('ACP session pool disposed')
     const cfg = this.deps.getConfig()
     const baseSignal = params.signal ? AbortSignal.any([this.lifetime.signal, params.signal]) : this.lifetime.signal
@@ -1500,8 +1532,11 @@ export class AcpSessionPool extends EventEmitter {
         const watcher = createTurnOutcomeWatcher(acpSessionId, lease.env)
         const result = await client.sessionPrompt({ sessionId: acpSessionId, prompt: promptBlocks }, timeoutMs, diagnostics)
         const completed = result.stopReason !== 'cancelled' && result.stopReason !== 'aborted'
-        diagnostics?.summary(this.deps.log, { sessionKey: params.sessionKey ?? '__auxiliary__', ...meta,
-          mode: 'read-only', preset: 'read-only', approval: 'never' }, result.stopReason, runSignal.aborted || !completed)
+        const aborted = runSignal.aborted || !completed
+        if (diagnostics && (!aborted || diagnostics.completed || diagnostics.failed || diagnostics.unfinished || diagnostics.droppedToolFrames)) {
+          diagnostics.summary(this.deps.log, { sessionKey: params.sessionKey ?? '__auxiliary__', ...meta,
+            mode: 'read-only', preset: 'read-only', approval: 'never' }, result.stopReason, aborted)
+        }
         runSignal.throwIfAborted()
         const hidden = completed && watcher.check(result)
         if (hidden) {
@@ -1658,7 +1693,7 @@ export class AcpSessionPool extends EventEmitter {
   invalidateCatalog(): void {
     this.accountCatalogs.clear()
     // Existing menu entries are a last-known-good fallback until re-probed.
-    for (const entry of this.menuObservations.values()) entry.expiresAt = 0
+    for (const entry of this.menuObservations.values()) entry.expiresAt = entry.menuRefreshAt = 0
     this.restartCatalogProbe()
     this.reconcileMenuAccounts()
   }
@@ -1740,11 +1775,25 @@ export class AcpSessionPool extends EventEmitter {
     this.catalogProbe = undefined
   }
 
-  private runCatalogProbe(cwd?: string, force = false): Promise<AcpModelOption[]> {
+  async readModelMenu(): Promise<AcpModelOption[]> {
+    if (this.disposed) throw new Error('ACP session pool disposed')
+    if (!this.reconcileMenuAccounts()) return []
+    const cached = this.publicModels()
+    if (!cached.length) return this.refreshModels(undefined, undefined, 'menu')
+
+    const now = Date.now()
+    if (!this.catalogProbe && now >= this.catalogBackoffUntil &&
+        this.menuAccountIds().some(id => this.accountEligible(id) && (this.menuObservations.get(id)?.menuRefreshAt ?? 0) <= now)) {
+      void this.runCatalogProbe(undefined, 'menu').catch(() => { /* 探测已记录错误和重试状态。 */ })
+    }
+    return cached
+  }
+
+  private runCatalogProbe(cwd: string | undefined, source: CatalogProbeSource): Promise<AcpModelOption[]> {
     if (!this.catalogProbe) {
       const gen = this.catalogGeneration
       const signal = AbortSignal.any([this.lifetime.signal, this.catalogController.signal])
-      const probe = this.probeMenuCatalog(cwd, gen, signal, force).then(({ errors, succeeded }) => {
+      const probe = this.probeMenuCatalog(cwd, gen, signal, source).then(({ errors, succeeded }) => {
         signal.throwIfAborted()
         const tosError = errors.find(isTosViolationError)
         const recovered = this.lastError !== null && !errors.length
@@ -1768,7 +1817,7 @@ export class AcpSessionPool extends EventEmitter {
             this.catalogRetry = setTimeout(() => {
               this.catalogRetry = undefined
               this.catalogBackoffUntil = 0
-              void this.refreshModels(cwd).catch(() => {})
+              void this.refreshModels(cwd, undefined, 'retry').catch(() => {})
             }, delay)
             this.catalogRetry.unref?.()
           }
@@ -1786,7 +1835,7 @@ export class AcpSessionPool extends EventEmitter {
     return this.catalogProbe
   }
 
-  async refreshModels(cwd?: string, signal?: AbortSignal): Promise<AcpModelOption[]> {
+  async refreshModels(cwd?: string, signal?: AbortSignal, source: CatalogRefreshSource = 'runtime'): Promise<AcpModelOption[]> {
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('ACP session pool disposed')
     if (!this.reconcileMenuAccounts()) return []
@@ -1795,7 +1844,7 @@ export class AcpSessionPool extends EventEmitter {
     const cached = this.publicModels()
     if (!this.catalogProbe && ((cached.length > 0 && now < this.catalogBackoffUntil) ||
       (eligible.length > 0 && eligible.every(id => (this.menuObservations.get(id)?.expiresAt ?? 0) > now)))) return cached
-    const probe = this.runCatalogProbe(cwd)
+    const probe = this.runCatalogProbe(cwd, source)
     // Cancel only this caller's wait: the constrained probe is shared by unrelated callers.
     const aborted = signal ? Promise.withResolvers<never>() : undefined
     const listener = signal && aborted ? addAbortListener(signal, () => aborted.reject(signal.reason)) : undefined
@@ -1820,7 +1869,7 @@ export class AcpSessionPool extends EventEmitter {
     if (this.disposed) throw new Error('ACP session pool disposed')
     if (!this.reconcileMenuAccounts()) return []
     this.restartCatalogProbe()
-    await this.runCatalogProbe(cwd, true)
+    await this.runCatalogProbe(cwd, 'manual')
     this.reconcileMenuAccounts()
     return this.publicModels()
   }
@@ -1838,10 +1887,10 @@ export class AcpSessionPool extends EventEmitter {
 
   /** Run the same confined, prompt-free native handshake for menu and staged-login probes.
    * The staged form is deliberately not associated with a scheduler account or a live catalog. */
-  private async readNativeCatalog(account: string | { pendingEnterpriseBin: string }, root: string, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal) {
+  private async readNativeCatalog(account: string | { pendingEnterpriseBin: string }, root: string, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal, source: CatalogProbeSource) {
     signal.throwIfAborted()
     const policy: FilePolicy = { sessionId: '__catalog__', workspaceRoot: root, mode: 'read-only' }
-    const { client, initResult } = await this.newClient(account, policy, env, signal)
+    const { client, initResult } = await this.newClient(account, policy, env, signal, undefined, undefined, source)
     let sessionId: string | undefined
     const stop = () => client.dispose(signal.reason)
     signal.addEventListener('abort', stop, { once: true })
@@ -1867,7 +1916,7 @@ export class AcpSessionPool extends EventEmitter {
     const probe = async () => {
       const cfg = this.deps.getConfig()
       await this.egressGuard.assertAllowed({ accountId: '__pending_enterprise__', env, mode: cfg.geoFenceMode, signal: deadline })
-      const result = await this.readNativeCatalog({ pendingEnterpriseBin: bin }, cwd, env, deadline)
+      const result = await this.readNativeCatalog({ pendingEnterpriseBin: bin }, cwd, env, deadline, 'enterprise-login')
       deadline.throwIfAborted()
       if (!result.res.sessionId?.trim() || !modelCatalog(result.res).models.length) throw new Error('Empty ACP session or catalog')
       return result
@@ -1888,23 +1937,24 @@ export class AcpSessionPool extends EventEmitter {
       image: initResult.agentCapabilities?.promptCapabilities?.image === true })
   }
 
-  private async probeMenuCatalog(cwd: string | undefined, expectedGen: number, signal: AbortSignal, force: boolean) {
+  private async probeMenuCatalog(cwd: string | undefined, expectedGen: number, signal: AbortSignal, source: CatalogProbeSource) {
     const ids = this.menuAccountIds()
     const eligible = ids.filter(id => this.accountEligible(id))
     const now = Date.now()
-    const due = eligible.filter(id => force || (this.menuObservations.get(id)?.expiresAt ?? 0) <= now)
+    // 后台刷新仍按请求预检的时效补齐账号，保证并发预检可以安全地等待同一个探测。
+    const due = eligible.filter(id => source === 'manual' || (this.menuObservations.get(id)?.expiresAt ?? 0) <= now)
     const errors: unknown[] = []
     let succeeded = eligible.some(id => !due.includes(id) && this.menuObservations.has(id))
     // Reuse the scheduler's diagnostic when all accounts are blocked; never launch a blocked peer.
     for (const accountId of eligible.length ? due : ids.slice(0, 1)) {
       signal.throwIfAborted()
       try {
-        await this.probeCatalog(cwd, expectedGen, { accountId, menu: true }, signal)
+        await this.probeCatalog(cwd, expectedGen, { accountId, menu: true }, source, signal)
         succeeded = true
       } catch (err) {
         signal.throwIfAborted()
         const previous = this.menuObservations.get(accountId)
-        if (previous) previous.expiresAt = 0
+        if (previous) previous.expiresAt = previous.menuRefreshAt = 0
         errors.push(err)
         if (isTosViolationError(err)) break
       }
@@ -1916,6 +1966,7 @@ export class AcpSessionPool extends EventEmitter {
     cwd: string | undefined,
     expectedGen: number | undefined,
     target: { accountId: string; model?: string; menu?: boolean; verification?: boolean },
+    source: CatalogProbeSource,
     baseSignal = this.lifetime.signal,
   ): Promise<AcpModelOption[]> {
     const { accountId } = target
@@ -1930,7 +1981,7 @@ export class AcpSessionPool extends EventEmitter {
       if (lease.accountId !== accountId) throw new Error('ACP catalog account changed during preparation; retry the turn')
       await this.assertEgressAllowed(accountId, lease.env, signal)
       const root = cwd || this.deps.getConfig().workspaceRoot || process.cwd()
-      const { res, initResult } = await this.readNativeCatalog(accountId, root, lease.env, signal)
+      const { res, initResult } = await this.readNativeCatalog(accountId, root, lease.env, signal, source)
       signal.throwIfAborted()
       if (expectedGen !== undefined && expectedGen !== this.catalogGeneration) throw new Error('ACP catalog scope changed; retry discovery')
       this.assertAccountEnabled(accountId)
@@ -2047,7 +2098,7 @@ export class AcpSessionPool extends EventEmitter {
     const generation = this.generation(accountId)
     let status: 'verified' | 'local_only' = 'local_only'
     try {
-      const models = await this.probeCatalog(undefined, undefined, {accountId, model:'', verification:true}, AbortSignal.any([this.lifetime.signal, generation.controller.signal]))
+      const models = await this.probeCatalog(undefined, undefined, {accountId, model:'', verification:true}, 'account-verification', AbortSignal.any([this.lifetime.signal, generation.controller.signal]))
       if (models.length) status = 'verified'
     } catch { /* Local credentials remain intact even when an older CLI rejects authenticate. */ }
     if (this.disposed || generation !== this.generation(accountId) || !this.accountStates().some(a => a.enabled && a.id === accountId)) return 'local_only'
@@ -2166,9 +2217,11 @@ export class AcpSessionPool extends EventEmitter {
     const menuIds = this.menuAccountIds()
     if (fromProbe === 'target' || !menuIds.includes(accountId) ||
       (fromProbe !== 'menu' && !previous && menuIds.length !== 1)) return catalog
+    const observedAt = Date.now()
     this.menuObservations.set(accountId, {
       catalog: previous ? mergeModelCatalog(previous.catalog, snapshot) : snapshot,
-      expiresAt: snapshot.complete ? Date.now() + 5 * 60_000 : previous?.expiresAt ?? 0,
+      expiresAt: snapshot.complete ? observedAt + CATALOG_TTL_MS : previous?.expiresAt ?? 0,
+      menuRefreshAt: snapshot.complete || fromProbe === 'menu' ? observedAt + CATALOG_MENU_TTL_MS : previous?.menuRefreshAt ?? 0,
       initResult: initResult ?? previous?.initResult,
       tier: res._meta?.antigravity?.tier?.name ?? previous?.tier ?? null,
     })

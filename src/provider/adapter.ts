@@ -128,7 +128,7 @@ export class AcpAdapter extends LlmAdapter {
   }
 
   override async listModels(_provider: string): Promise<LlmModelInfo[]> {
-    const models = await this.deps.pool.refreshModels()
+    const models = await this.deps.pool.readModelMenu()
     return models.filter(m => !m.variantOf).map((m) => ({
       provider: PROVIDER_ID, id: m.value, name: m.name, inputModalities: this.inputModalities(),
     }))
@@ -148,7 +148,7 @@ export class AcpAdapter extends LlmAdapter {
       return this.modelInfo(model, caps?.model, caps?.image && this.deps.readImage ? ['text', 'image'] : ['text'],
         caps?.contextWindow ?? this.deps.pool.defaultContextWindowFor(model))
     }
-    const models = await this.deps.pool.refreshModels(undefined, signal).catch((err: unknown) => {
+    const models = await this.deps.pool.refreshModels(undefined, signal, 'request').catch((err: unknown) => {
       signal?.throwIfAborted()
       if (err instanceof LlmError) throw err
       throw new LlmError(formatCatalogProbeError(err), 'DISCOVERY_FAILED', { cause: err })
@@ -697,7 +697,7 @@ export class AcpAdapter extends LlmAdapter {
     const prompt = buildAuxiliaryPromptBlocks(auxMessages)
     const rec = new AcpRunRecording(undefined, options.sessionId)
     const ac = new AbortController()
-    const onAbort = (): void => ac.abort()
+    const onAbort = (): void => ac.abort(options.signal?.reason)
     options.signal?.addEventListener('abort', onAbort, { once: true })
     rec.setCancelHandler(() => ac.abort())
     const combinedSignal = options.signal ? AbortSignal.any([ac.signal, options.signal]) : ac.signal
@@ -713,6 +713,7 @@ export class AcpAdapter extends LlmAdapter {
 
     void this.deps.pool
       .runAuxiliaryPrompt({
+        purpose,
         sessionKey: options.sessionId,
         model: resolvedModel,
         effort: resolvedEffort,

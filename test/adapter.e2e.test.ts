@@ -158,6 +158,38 @@ test('empty incomplete tool turns surface an error and keep redacted, per-prompt
   assert.doesNotMatch(logs.join('\n'), /PRIVATE_|git (?:push|status)|\/private\/|EMPTY_STOP_DIAGNOSTIC/)
 })
 
+test('auxiliary outcomes separate caller timeouts from regular completion and never log raw purpose or abort reasons', async t => {
+  const logs: string[] = []
+  const reported = Promise.withResolvers<void>()
+  const { adapter, pool } = createHarness({ log: line => {
+    logs.push(line)
+    if (line.startsWith('ACP auxiliary ') && line.includes('caller-timeout')) reported.resolve()
+  } })
+  t.after(() => pool.dispose())
+
+  const options = { provider: PROVIDER_ID, model: 'gemini-4-neon' }
+  const controller = new AbortController()
+  const stream = adapter.stream({ ...options, purpose: 'timeline-report', signal: controller.signal,
+    messages: [fixtureUser('SLOW_CANCEL')],
+  } as GenerateOptions<string>)
+  for await (const chunk of stream) {
+    if (chunk.type === 'text-delta') controller.abort(new DOMException('PRIVATE_ABORT_REASON', 'TimeoutError'))
+  }
+  assert.ok(controller.signal.aborted)
+  await reported.promise
+  await collectChunks(adapter.stream({ ...options, purpose: 'PRIVATE_PURPOSE', messages: [fixtureUser('example')] } as GenerateOptions<string>))
+  await collectChunks(adapter.stream({ ...options, purpose: 'session-title', messages: [fixtureUser('ACP_TERMINAL_CASE:plain-aborted')] } as GenerateOptions<string>))
+
+  const outcomes = logs.filter(line => line.startsWith('ACP auxiliary ')).map(line => JSON.parse(line.slice('ACP auxiliary '.length)))
+  assert.deepEqual(outcomes.map(({ purpose, outcome }) => ({ purpose, outcome })), [
+    { purpose: 'timeline-report', outcome: 'caller-timeout' },
+    { purpose: 'other', outcome: 'completed' },
+    { purpose: 'session-title', outcome: 'peer-cancelled' },
+  ])
+  assert.ok(outcomes.every(result => Number.isInteger(result.elapsedMs) && result.elapsedMs >= 0))
+  assert.doesNotMatch(logs.join('\n'), /PRIVATE_ABORT_REASON|PRIVATE_PURPOSE|ACP prompt warning/)
+})
+
 test('auxiliary tool diagnostics are opt-in and bounded without dropping streamed updates', async t => {
   const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt')
   const logs: string[] = []
