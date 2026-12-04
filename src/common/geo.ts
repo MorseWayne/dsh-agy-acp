@@ -2,6 +2,10 @@ import type { GeoFenceMode } from './types.ts'
 
 export const GEO_FENCE_MODES = ['block', 'strict', 'warn', 'off'] as const
 
+export function enforcesGeoFence(mode: GeoFenceMode): boolean {
+  return mode === 'block' || mode === 'strict'
+}
+
 /**
  * Regions known to be restricted by Google Generative AI / Antigravity geo-fencing.
  */

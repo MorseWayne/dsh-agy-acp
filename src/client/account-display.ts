@@ -101,6 +101,10 @@ export function formatEgressProbeSource(probeSource: string | null | undefined):
 }
 
 export function formatEgressBadge(egress: AccountEgressSnapshot | undefined, mode: GeoFenceMode = 'block'): EgressBadgeDisplay {
+  if (mode === 'off') {
+    const result = !egress ? '' : ` · 上次检测：${{ supported: '通过', unsupported: '受限', unknown: '未确认', error: '失败' }[egress.status]}${egress.country ? `（${egress.country}）` : ''}`
+    return { label: `本地检查已关闭${result}`, tone: 'idle' }
+  }
   if (!egress) {
     return { label: '出口：待检测', tone: 'idle' }
   }
@@ -114,7 +118,7 @@ export function formatEgressBadge(egress: AccountEgressSnapshot | undefined, mod
   if (egress.status === 'unsupported') {
     const region = egress.country ?? (egress.probeSource === 'runtime-400' ? '上游 400' : 'Google 受限区')
     return {
-      label: `出口：${region}（${modeLabel}）· 不支持 Gemini（${mode === 'off' ? '本地防护关闭' : mode === 'warn' ? '仅告警' : '策略拦截'}）`,
+      label: `出口：${region}（${modeLabel}）· 不支持 Gemini（${mode === 'warn' ? '仅告警' : '策略拦截'}）`,
       tone: 'error',
     }
   }

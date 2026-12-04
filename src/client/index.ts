@@ -266,7 +266,7 @@ export function SettingsView({
   const sessions = status.sessions
   const accounts = status.accounts
   const canRefreshModels = accounts.some(account => account.enabled)
-  const attentionCount = accounts.filter(a => accountAttention(a, status.updatedAt)).length
+  const attentionCount = accounts.filter(a => accountAttention(a, status.updatedAt, status.config?.geoFenceMode)).length
 
   return h(
     'div',

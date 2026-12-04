@@ -1,4 +1,4 @@
-import type { AccountHealthSnapshot, AcpCapabilitiesSnapshot, McpBridgeSnapshot, SessionSummary } from '../common/types.ts'
+import type { AccountHealthSnapshot, AcpCapabilitiesSnapshot, GeoFenceMode, McpBridgeSnapshot, SessionSummary } from '../common/types.ts'
 
 import { activeCooldowns, lowQuotaWarnings } from './account-display.ts'
 
@@ -26,11 +26,11 @@ export function recoveryCapability(caps?: AcpCapabilitiesSnapshot): string {
   return `session/resume：${capabilityLabel(caps?.resumeSession)} · session/load：${capabilityLabel(caps?.loadSession)}`
 }
 
-export function accountAttention(account: AccountHealthSnapshot, at: number): string {
+export function accountAttention(account: AccountHealthSnapshot, at: number, mode: GeoFenceMode = 'block'): string {
   if (!account.enabled) return ''
   if (account.tosBlocked) return '风控隔离'
-  if (account.egress?.status === 'unsupported') return '上次检测出口受限'
-  if (account.egress?.status === 'error' || account.egress?.status === 'unknown') return '出口待核查'
+  if (mode !== 'off' && account.egress?.status === 'unsupported') return '上次检测出口受限'
+  if (mode !== 'off' && (account.egress?.status === 'error' || account.egress?.status === 'unknown')) return '出口待核查'
   if (activeCooldowns(account.families, at).length) return '本地冷却'
   if (lowQuotaWarnings(account.quota, at).length) return '配额偏低'
   return account.lastError ? '最近请求异常' : ''

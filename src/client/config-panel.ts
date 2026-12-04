@@ -332,8 +332,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
     agyBin !== baseline.agyBin ||
     workspaceRoot !== baseline.workspaceRoot ||
     idleMinutes !== baseline.idleMinutes ||
-    timeoutSeconds !== baseline.timeoutSeconds ||
-    geoFenceMode !== baseline.geoFenceMode
+    timeoutSeconds !== baseline.timeoutSeconds
 
   const validationError = !idleValid
     ? `空闲会话回收须为 ${SESSION_IDLE_TTL_MIN_MS / 60_000}–${SESSION_IDLE_TTL_MAX_MS / 60_000} 之间的整数分钟`
@@ -761,7 +760,28 @@ export const ConfigPanel = React.memo(function ConfigPanel({
       }),
     ),
 
-    // Card 3: Scheduling & Advanced Environment Settings
+    h('section', { className: 'agy-acp-card' },
+      h(ToggleSwitch, {
+        checked: geoFenceMode !== 'off',
+        onChange: (enabled: boolean) => setGeoFenceMode(enabled ? (baseline.geoFenceMode === 'off' ? 'block' : baseline.geoFenceMode) : 'off'),
+        title: '本地地域检查',
+        description: '默认开启。关闭并保存后，插件不再自动检测出口，也不会因地域错误暂停账号。仍可手动「检测出口」；Google 拒绝的请求仍会报错。',
+      }),
+      geoFenceMode !== 'off' && h('label', null,
+        h('span', { className: 'agy-acp-field-label' }, '检查策略'),
+        h('select', {
+          value: geoFenceMode,
+          onChange: (e: { target: { value: string } }) => {
+            if (isGeoFenceMode(e.target.value)) setGeoFenceMode(e.target.value)
+          }, className: 'agy-acp-select',
+        },
+        h('option', { value: 'block' }, '拦截受限地区（推荐，默认）'),
+        h('option', { value: 'strict' }, '严格模式（受限与未知均拦截）'),
+        h('option', { value: 'warn' }, '仅告警不拦截')),
+      ),
+    ),
+
+    // Scheduling & Advanced Environment Settings
     h(
       'div',
       { className: 'agy-acp-card' },
@@ -789,7 +809,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
                 ? h('span', { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--warn' }, '已修改')
                 : null,
           ),
-          h('span', { className: 'agy-acp-caption' }, '路径 · 超时 · 地域合规'),
+          h('span', { className: 'agy-acp-caption' }, '路径 · 超时'),
         ),
         h(
           'div',
@@ -856,25 +876,6 @@ export const ConfigPanel = React.memo(function ConfigPanel({
                 onChange: (e: { target: { value: string } }) => setTimeoutSeconds(e.target.value),
                 className: 'agy-acp-input',
               }),
-            ),
-            h(
-              'label',
-              null,
-              h('div', { className: 'agy-acp-field-label' }, '地域合规防护（防封号拦截）'),
-              h(
-                'select',
-                {
-                  value: geoFenceMode,
-                  onChange: (e: { target: { value: string } }) => {
-                    if (isGeoFenceMode(e.target.value)) setGeoFenceMode(e.target.value)
-                  },
-                  className: 'agy-acp-select',
-                },
-                h('option', { value: 'block' }, '拦截受限地区（推荐，默认）'),
-                h('option', { value: 'strict' }, '严格模式（受限与未知均拦截）'),
-                h('option', { value: 'warn' }, '仅告警不拦截'),
-                h('option', { value: 'off' }, '关闭'),
-              ),
             ),
           ),
         ),

@@ -357,7 +357,12 @@ test('SettingsView conditionally mounts tabs, renders model select, lastError ba
   assert.match(configHtml, /高级与环境设置/)
   assert.match(configHtml, /空闲会话回收/)
   assert.match(configHtml, /单次请求超时/)
-  assert.match(configHtml, /地域合规防护（防封号拦截）/)
+  assert.match(configHtml, /aria-label="本地地域检查" aria-checked="true"/)
+  assert.ok(configHtml.indexOf('本地地域检查') < configHtml.indexOf('高级与环境设置'))
+  const offConfig = { ...snap, config: { ...snap.config!, geoFenceMode: 'off' as const } }
+  const offHtml = panelMarkup(offConfig, 'live', 'config')
+  assert.match(offHtml, /aria-label="本地地域检查" aria-checked="false"/)
+  assert.doesNotMatch(offHtml, /拦截受限地区（推荐，默认）/)
   assert.match(configHtml, /拦截受限地区（推荐，默认）/)
   assert.match(configHtml, /严格模式（受限与未知均拦截）/)
   assert.match(configHtml, /配额感知多账号调度（Quota-Aware Scheduling）/)
@@ -582,9 +587,10 @@ test('panel navigation surfaces only enabled-account alerts; empty states point 
 test('restricted egress reflects warn/off policy rather than claiming every request is blocked', () => {
   const sample: AccountHealthSnapshot = { ...account, egress: { status: 'unsupported', country: 'HK', ipMasked: null,
     proxyMode: 'direct', probeSource: null, checkedAt: now, expiresAt: now + 20_000 } }
-  for (const [geoFenceMode, expected] of [['warn', '仅告警'], ['off', '本地防护关闭']] as const) {
+  for (const [geoFenceMode, expected] of [['warn', '仅告警'], ['off', '本地检查已关闭 · 上次检测：受限（HK）']] as const) {
     const html = renderToStaticMarkup(React.createElement(AccountCard, { account: sample, geoFenceMode, applyStatus: () => {} }))
-    assert.ok(html.includes(`不支持 Gemini（${expected}）`))
+    assert.ok(html.includes(expected))
+    assert.match(html, />检测出口<\/button>/)
     assert.doesNotMatch(html, /已拦截|策略拦截/)
   }
 })

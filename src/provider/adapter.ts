@@ -21,7 +21,8 @@ import {
 import { mapContextUsage } from '../acp/usage.ts'
 import { callUsageToTokenUsage, TranscriptUsageTailer } from '../acp/transcript-usage.ts'
 import { defaultEffort, effortLabel } from '../common/effort.ts'
-import { isGeoUnsupportedError } from '../common/geo.ts'
+import { enforcesGeoFence, isGeoUnsupportedError } from '../common/geo.ts'
+import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import {
   buildActiveReplacementGuidance,
   buildLazyToolCatalogGuidance,
@@ -514,6 +515,22 @@ export class AcpAdapter extends LlmAdapter {
         signal?.removeEventListener('abort', onAbort)
       }
 
+      // Use the live policy: a user may disable protection while a prompt is in flight.
+      const finishGeoFailure = (upstream: Error, noFailover = false): void => {
+        const snap = this.deps.pool.recordGeoRejection(session.accountId)
+        const error = acpError(snap
+          ? `[地域限制熔断] Google API 拒绝了当前网络出口地域${snap.country ? `（${snap.country}）` : ''}。已断开当前连接并在本地暂停使用该账号出口 60 秒；切换出口后可点击「检测出口」。`
+          : sanitizeDiagnosticText(upstream.message, 300), 'ACP_GEO_UNSUPPORTED')
+        if (snap) {
+          this.deps.pool.reportAccountFailure(session.accountId, targetModel, upstream)
+          if (this.deps.pool.owns(session)) this.deps.pool.invalidate(sessionKey)
+        } else {
+          this.deps.pool.recordAccountFailureUsage(session.accountId, targetModel, upstream)
+        }
+        cleanupTurn()
+        rec.fail(error, !snap || noFailover)
+      }
+
       // Run `session/prompt` in background so the recording can span multiple DSH tool-mirror loops.
       void client
         .sessionPrompt({ sessionId: session.acpSessionId, prompt: promptBlocks }, cfg.requestTimeoutMs, rec.diagnostics)
@@ -541,16 +558,7 @@ export class AcpAdapter extends LlmAdapter {
               return
             }
             if (hiddenFailure.kind === 'geo') {
-              const snap = this.deps.pool.recordGeoRejection(session.accountId)
-              const regionHint = snap.country ? `（当前检测地区：${snap.country}）` : ''
-              const geoErr = acpError(
-                `[地域限制熔断] 上游 Google API 拒绝了当前网络出口地域（400 FAILED_PRECONDITION）${regionHint}。已断开当前代理长连接并在本地立即熔断该账号出口 60 秒以防连续请求触发风控；请切换至 US / JP / SG / TW 等支持区域节点后，在控制台点击「检测出口」恢复。`,
-                'ACP_GEO_UNSUPPORTED',
-              )
-              this.deps.pool.reportAccountFailure(session.accountId, targetModel, geoErr, { code: 'FAILED_PRECONDITION' })
-              if (this.deps.pool.owns(session)) this.deps.pool.invalidate(sessionKey)
-              cleanupTurn()
-              rec.fail(geoErr, noAccountFailover)
+              finishGeoFailure(new Error(`${hiddenFailure.code}: ${hiddenFailure.message}`), noAccountFailover)
               return
             }
             if (hiddenFailure.sessionBroken) {
@@ -624,14 +632,8 @@ export class AcpAdapter extends LlmAdapter {
               'ACP_TOS_VIOLATION',
             )
           } else if (!(err instanceof AcpProcessExitError) && isGeoUnsupportedError(error)) {
-            const snap = this.deps.pool.recordGeoRejection(session.accountId)
-            this.deps.pool.reportAccountFailure(session.accountId, targetModel, error)
-            forceInvalidate = true
-            const regionHint = snap.country ? `（当前检测地区：${snap.country}）` : ''
-            error = acpError(
-              `[地域限制熔断] 上游 Google API 拒绝了当前网络出口地域（400 FAILED_PRECONDITION）${regionHint}。已断开当前代理长连接并在本地立即熔断该账号出口 60 秒以防连续请求触发风控；请切换至 US / JP / SG / TW 等支持区域节点后，在控制台点击「检测出口」恢复。`,
-              'ACP_GEO_UNSUPPORTED',
-            )
+            finishGeoFailure(error)
+            return
           } else {
             this.deps.pool.reportAccountFailure(
               session.accountId,
@@ -737,7 +739,9 @@ export class AcpAdapter extends LlmAdapter {
           )
         } else if (isGeoUnsupportedError(error)) {
           error = acpError(
-            '[地域限制熔断] 上游 Google API 拒绝了当前网络出口地域（400 FAILED_PRECONDITION）。已在本地熔断该账号出口 60 秒；请切换至支持区域节点后重试。',
+            enforcesGeoFence(this.deps.getConfig().geoFenceMode)
+              ? '[地域限制熔断] Google API 拒绝了当前出口地域，已在本地暂停使用该账号出口 60 秒。'
+              : sanitizeDiagnosticText(error.message, 300),
             'ACP_GEO_UNSUPPORTED',
           )
         }

@@ -142,7 +142,7 @@ npm run build
 
 ### 4. 纯匿名出口合规探测与防风控熔断（GeoFence Guard）
 - **零第三方依赖纯匿名探测**（`src/runtime/egress-guard.ts`）：直接探测 `HEAD https://aistudio.google.com/` 与匿名 `POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`，不发送任何凭据，严格对齐 Go `agy` 的代理路由规则（`NO_PROXY` → `HTTPS_PROXY` → `ALL_PROXY` → `HTTP_PROXY`），原生支持 HTTP `CONNECT`、SOCKS5/SOCKS5H（`ATYP=0x03` 远端解析防 DNS 泄露）及直连/TUN，完美适配 Clash Verge 等分流代理。
-- **4 链路统一守门与漏网 400 瞬时熔断**：覆盖主对话（新建与长连接复用）、辅助调用、模型目录探测与配额查询。支持 `block`（默认）/ `strict` / `warn` / `off` 四档策略；一旦代理漂移触发上游 `400 FAILED_PRECONDITION`，立即销毁旧子进程（释放固定 Go HTTP/2 连接）、触发 60 秒本地熔断并保留 `SessionIndex` 供多账号无缝切号恢复。
+- **控制台 → 配置 → 本地地域检查**：默认开启（`block`），也可选严格检查（`strict`）或仅告警（`warn`）。关闭并保存（`off`）后，对话、辅助请求、模型目录及配额查询均跳过自动出口预检；上游明确拒绝地域时仍会报错，但不会因此锁账号 60 秒。账号页的「检测出口」仍可手动使用，不会重新打开开关。配额冷却与账号风控隔离不受影响。
 
 ### 5. 多账号配额池、面板内引导登录与 TOS 隔离
 - **自动轮换时看所有可用账号的模型**：模型目录按账号分别缓存，菜单合并同名模型和推理档位。例如 A 只有 Hydrogen，B 有 Hydrogen 和 Neon，自动轮换时两个模型都能选，Neon 请求只走支持它的账号。选定单个账号后，菜单只显示该账号的目录。

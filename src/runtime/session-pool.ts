@@ -8,7 +8,7 @@ import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '..
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
 import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
 import { resolveModelAccountRoute } from '../common/account-routing.ts'
-import { isGeoUnsupportedError } from '../common/geo.ts'
+import { enforcesGeoFence, isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import {
   supportsMcpHttp,
@@ -48,7 +48,7 @@ import {
   type UsageTotals,
 } from '../common/types.ts'
 
-import { MultiAccountPool, NO_ENABLED_ACCOUNTS, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
+import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { UsageStore } from './usage-store.ts'
 import {
   AccountQuotaError,
@@ -395,6 +395,7 @@ export class AcpSessionPool extends EventEmitter {
       }
     } catch (err) {
       if (err instanceof EgressBlockedError) {
+        if (!enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return
         this.accountProvider.markGeoBlocked?.(accountId, err.snapshot.expiresAt, err.message)
         this.emitStatus()
       }
@@ -407,14 +408,12 @@ export class AcpSessionPool extends EventEmitter {
       throw new EgressCheckError('ACP 插件未启用', 409)
     }
     const accounts = this.accountProvider.getHealthSnapshots?.() ?? []
-    const mode = this.deps.getConfig().geoFenceMode
-
     const probeOne = async (id: string): Promise<AccountEgressSnapshot> => {
       const env = this.accountProvider.getAccountEnv?.(id)
       const snap = await this.egressGuard.check(id, env, { force: true, signal: this.lifetime.signal })
       if (snap.status === 'supported') {
         this.accountProvider.clearGeoBlock?.(id)
-      } else if (snap.status === 'unsupported' && mode !== 'off' && mode !== 'warn') {
+      } else if (snap.status === 'unsupported' && enforcesGeoFence(this.deps.getConfig().geoFenceMode)) {
         this.accountProvider.markGeoBlocked?.(id, snap.expiresAt, snap.reason)
       }
       return snap
@@ -442,16 +441,21 @@ export class AcpSessionPool extends EventEmitter {
     this.emitStatus()
   }
 
-  recordGeoRejection(accountId: string, env?: NodeJS.ProcessEnv, publishError = true): AccountEgressSnapshot {
+  onGeoPolicyChanged(): void {
+    if (enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return
+    this.accountProvider.clearGeoBlock?.()
+    if (/^\[(?:安全拦截|地域(?:风控|限制)熔断)\]/.test(this.lastError ?? '')) this.lastError = null
+    this.emitStatus()
+  }
+
+  recordGeoRejection(accountId: string, env?: NodeJS.ProcessEnv, publishError = true): AccountEgressSnapshot | null {
+    if (!enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return null
     this.assertAccountEnabled(accountId)
     const resolvedEnv = env ?? this.accountProvider.getAccountEnv?.(accountId)
     const snap = this.egressGuard.recordGeoRejection(accountId, resolvedEnv, () => {
       if (!this.disposed) this.emitStatus()
     })
-    const mode = this.deps.getConfig().geoFenceMode
-    if (mode !== 'off' && mode !== 'warn') {
-      this.accountProvider.markGeoBlocked?.(accountId, snap.expiresAt, snap.reason)
-    }
+    this.accountProvider.markGeoBlocked?.(accountId, snap.expiresAt, snap.reason)
     if (publishError) {
       this.lastError = `[地域风控熔断] 账号“${this.accountLabel(accountId)}”触发上游 Google 地域限制（400），已在本地熔断 60 秒；请切换至支持地区节点后点击「检测出口」。`
     }
@@ -471,7 +475,10 @@ export class AcpSessionPool extends EventEmitter {
 
   reportAccountFailure(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void {
     this.recordAccountFailureUsage(accountId, model, error, options)
-    this.accountProvider.reportFailure?.(accountId, model, error, options)
+    // The account scheduler itself applies a geo cooldown on reportFailure.
+    if (enforcesGeoFence(this.deps.getConfig().geoFenceMode) || classifyAccountError(error) !== 'geo') {
+      this.accountProvider.reportFailure?.(accountId, model, error, options)
+    }
     this.emitStatus()
   }
 
@@ -1568,7 +1575,10 @@ export class AcpSessionPool extends EventEmitter {
           throw err
         }
         if (isGeoUnsupportedError(err)) {
-          this.recordGeoRejection(lease.accountId, lease.env)
+          if (!this.recordGeoRejection(lease.accountId, lease.env)) {
+            this.recordAccountFailureUsage(lease.accountId, usageModel, err)
+            throw err
+          }
           triedAccounts.add(lease.accountId)
           this.reportAccountFailure(lease.accountId, usageModel, err)
           if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
@@ -2285,7 +2295,7 @@ export function formatCatalogProbeError(err: unknown): string {
     return sanitizeDiagnosticText(err.message, 260)
   }
   if (isGeoUnsupportedError(err)) {
-    return '[地域限制熔断] ACP 模型目录探测被上游 Google 地域限制（400）拒绝，已暂停自动重试；请切换至支持地区节点后点击「检测出口」或「重新探测目录」。'
+    return `Google 拒绝了本次模型目录请求：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 220)}`
   }
   if (err instanceof AcpTimeoutError) {
     return err.stderrTail

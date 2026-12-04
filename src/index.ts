@@ -380,6 +380,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       const prevRoot = cfg.workspaceRoot
       const prevGeo = cfg.geoFenceMode
       cfg = resolveConfig({ ...baseCfg, ...persisted })
+      if (prevGeo !== cfg.geoFenceMode) pool.onGeoPolicyChanged()
       effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
       invalidateMcpToolCatalog()
       multiAccountPool.setModelRouting(cfg.modelAccountRouting)
@@ -399,6 +400,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       const prevRoot = cfg.workspaceRoot
       const prevGeo = cfg.geoFenceMode
       cfg = { ...baseCfg }
+      if (prevGeo !== cfg.geoFenceMode) pool.onGeoPolicyChanged()
       effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
       invalidateMcpToolCatalog()
       multiAccountPool.setModelRouting(cfg.modelAccountRouting)

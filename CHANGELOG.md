@@ -2,6 +2,11 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.2.2] - 2026-12-04
+
+- Expose the local region-check switch in the main settings panel. It stays on by default; manual egress checks remain available when it is off.
+- When local protection is off, report upstream region refusals without starting a background probe, disconnecting chat, or imposing a 60-second account cooldown. Turning protection off also releases existing geo cooldowns without clearing quota or account restrictions.
+
 ## [2.2.1] - 2026-12-03
 
 ### Changed

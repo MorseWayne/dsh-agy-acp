@@ -1272,16 +1272,20 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
   let launches = 0
   let currentCountry: 'HK' | 'US' = 'HK'
   let fakeNow = Date.now()
+  let probes = 0
   const cfg1 = resolveConfig({ enabled: true, geoFenceMode: 'block', requestTimeoutMs: 10_000 })
   const guard1 = new EgressGuard({
     now: () => fakeNow,
-    probeFn: async () => ({
-      status: currentCountry === 'HK' ? 'unsupported' : 'supported',
-      country: currentCountry,
-      ipMasked: '203.0.113.*',
-      proxyMode: 'proxy',
-      probeSource: 'mock-trace',
-    }),
+    probeFn: async () => {
+      probes++
+      return {
+        status: currentCountry === 'HK' ? 'unsupported' : 'supported',
+        country: currentCountry,
+        ipMasked: '203.0.113.*',
+        proxyMode: 'proxy',
+        probeSource: 'mock-trace',
+      }
+    },
   })
   const runs1 = new AcpRunStore()
   const pool1 = new AcpSessionPool({
@@ -1411,6 +1415,30 @@ test('EgressGuard blocks HK main chat & auxiliary calls with zero subprocess lau
     assert.match(finInlineGeo.reason.failure.message, /\[地域限制熔断\]/)
     assert.equal(pool1.getStatus().accounts[0]?.egress?.probeSource, 'runtime-400')
     assert.equal(pool1.getStatus().activeSessions, 0, 'sticky agy process must be torn down after inline geo 400')
+
+    // Disabling releases the existing geo cooldown. Manual results stay visible but never gate a turn.
+    cfg1.geoFenceMode = 'off'
+    pool1.onGeoPolicyChanged()
+    currentCountry = 'HK'
+    const beforeManual = probes
+    await pool1.checkAccountEgress(FIXTURE_ACCOUNT_ID)
+    assert.equal(probes, beforeManual + 1)
+    assert.equal(pool1.getStatus().accounts[0]?.egress?.country, 'HK')
+    for (const [prompt, aux] of [['FORCE_GEO_400', false], ['INLINE_GEO_400', false], ['FORCE_GEO_400', true], ['after refusal', false]] as const) {
+      const chunks = await collectChunks(adapter1.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
+        ...(aux ? { purpose: 'session-title' } : { sessionId: fixtureSession('geo-off') }), messages: [fixtureUser(prompt)],
+      } as GenerateOptions<string>))
+      const end = chunks.find(c => c.type === 'finish')
+      if (prompt === 'after refusal') {
+        assert.equal(end?.reason.kind, 'stop', 'same account can be used immediately after a geo refusal')
+      } else {
+        assert.ok(end?.reason.kind === 'error')
+        assert.match(end.reason.failure.message, /location is not supported/i)
+        assert.doesNotMatch(end.reason.failure.message, /熔断|60 秒/)
+      }
+      assert.equal(probes, beforeManual + 1, 'no automatic checks or background reprobes when off')
+      assert.equal(pool1.getStatus().activeSessions, 1, 'main connection remains open')
+    }
   } finally {
     pool1.dispose()
   }

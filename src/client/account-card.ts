@@ -150,7 +150,7 @@ export const AccountCard = React.memo(function AccountCard({
   const cooldowns = activeCooldowns(account.families, now)
   const { quota, egress } = account
   const lowWarnings = lowQuotaWarnings(quota, now)
-  const flag = accountAttention(account, now)
+  const flag = accountAttention(account, now, geoFenceMode)
   const isBusiness = isBusinessAccount(account)
   const isManagedBusiness = isBusiness && account.source === 'managed'
   const authMethodBadge = formatAuthMethodBadge(account)
@@ -568,9 +568,9 @@ export const AccountCard = React.memo(function AccountCard({
               `检测于 ${localTime(egress.checkedAt)}`,
             ].filter(Boolean).join(' · '),
           )
-        : h('span', { className: 'agy-acp-caption' }, '首次请求前自动预检，也可点击「检测出口」手动检查'),
+        : h('span', { className: 'agy-acp-caption' }, geoFenceMode === 'off' ? '可点击「检测出口」手动检查，不影响请求' : '首次请求前自动预检，也可点击「检测出口」手动检查'),
     ),
-    egress?.reason && egress.status !== 'supported'
+    geoFenceMode !== 'off' && egress?.reason && egress.status !== 'supported'
       ? h(
           'div',
           {
