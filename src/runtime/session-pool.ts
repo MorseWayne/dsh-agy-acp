@@ -245,6 +245,9 @@ export class AcpSessionPool extends EventEmitter {
   private readonly egressGuard: EgressGuard
   private readonly menuObservations = new Map<string, MenuObservation>()
   private readonly accountCatalogs = new Map<string, AccountModelCatalog>()
+  // Freshness of a successful targeted handshake, not proof of model or effort support.
+  private readonly targetProbeExpiry = new Map<string, number>()
+  private readonly targetProbes = new Map<string, { done: Promise<void>; controller: AbortController; waiters: number }>()
   private lastError: string | null = null
   private sweepTimer: ReturnType<typeof setInterval> | null = null
   private readonly usageStore: UsageStore
@@ -632,13 +635,49 @@ export class AcpSessionPool extends EventEmitter {
       await this.refreshModels(undefined, signal, 'request')
     } else {
       // Strict routing must never refresh capabilities under a different account.
-      const runSignal = signal ? AbortSignal.any([this.lifetime.signal, signal]) : this.lifetime.signal
-      await this.probeCatalog(undefined, this.catalogGeneration, { accountId, model }, 'request', runSignal)
+      await this.refreshTargetCatalog(accountId, model, signal)
     }
     signal?.throwIfAborted()
     this.assertModelAccountAvailable(model)
     if (this.callAccountFor(model) !== accountId) throw new Error('ACP account routing changed during call preparation; retry the turn')
     return { capabilities: read() }
+  }
+
+  private async refreshTargetCatalog(accountId: string, model: string, signal?: AbortSignal): Promise<void> {
+    // Establish the roster before acquiring a lease can synchronously announce an account change.
+    this.reconcileMenuAccounts()
+    const key = JSON.stringify([accountId, model])
+    if ((this.targetProbeExpiry.get(key) ?? 0) > Date.now()) return
+    let probe = this.targetProbes.get(key)
+    if (!probe) {
+      const generation = this.catalogGeneration
+      const controller = new AbortController()
+      const runSignal = AbortSignal.any([this.lifetime.signal, this.catalogController.signal, controller.signal])
+      // Install the in-flight entry before lease acquisition can notify synchronous listeners.
+      const done = Promise.resolve().then(async () => {
+        await this.probeCatalog(undefined, generation, { accountId, model }, 'request', runSignal)
+        runSignal.throwIfAborted()
+        // The account catalog remains the sole source of capabilities, including a missing model.
+        // Bound keys even when callers supply many distinct, unlisted model IDs.
+        this.targetProbeExpiry.delete(key)
+        if (this.targetProbeExpiry.size >= 256) this.targetProbeExpiry.delete(this.targetProbeExpiry.keys().next().value!)
+        this.targetProbeExpiry.set(key, Date.now() + CATALOG_TTL_MS)
+      }).finally(() => { if (this.targetProbes.get(key)?.done === done) this.targetProbes.delete(key) })
+      probe = { done, controller, waiters: 0 }
+      this.targetProbes.set(key, probe)
+    }
+    probe.waiters++
+    const aborted = signal ? Promise.withResolvers<never>() : undefined
+    const listener = signal && aborted ? addAbortListener(signal, () => aborted.reject(signal.reason)) : undefined
+    try {
+      await (aborted ? Promise.race([probe.done, aborted.promise]) : probe.done)
+    } finally {
+      listener?.[Symbol.dispose]()
+      if (--probe.waiters === 0 && this.targetProbes.get(key) === probe) {
+        this.targetProbes.delete(key)
+        probe.controller.abort(signal?.reason)
+      }
+    }
   }
 
   supportsImageInput(): boolean {
@@ -1778,6 +1817,8 @@ export class AcpSessionPool extends EventEmitter {
     this.catalogGeneration++
     this.catalogController.abort(new Error('ACP catalog scope changed; retry discovery'))
     this.catalogController = new AbortController()
+    this.targetProbes.clear()
+    this.targetProbeExpiry.clear()
     this.catalogBackoffUntil = 0
     clearTimeout(this.catalogRetry)
     this.catalogRetry = undefined

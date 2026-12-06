@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.2.3] - 2026-12-07
+
+- When returning to a live or restored Antigravity chat after using another DSH provider, include a bounded text record of the intervening turns without re-running their tools. Ordinary follow-ups still send only the new input.
+- Share strict account/model capability probes and reuse successful probes for five minutes even when the catalog doesn't advertise reasoning levels. Explicit selections are still checked on the actual session.
+- Forward the finalized DSH `read_image` attachment as an MCP image result on image-capable sessions, rather than reporting success with only attachment metadata.
+- Retire restored conversations when agy wraps a corrupted thought signature in its generic RPC error; do not replay the failed prompt or switch accounts.
+
 ## [2.2.2] - 2026-12-04
 
 - Expose the local region-check switch in the main settings panel. It stays on by default; manual egress checks remain available when it is off.

@@ -16,6 +16,7 @@ import {
   type McpToolPolicyConfig,
 } from '../common/mcp-tool-policy.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
+import type { McpToolResult } from '../common/mcp-result.ts'
 import { MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME } from '../common/types.ts'
 import {
   compactToolsForAgyBudget,
@@ -30,10 +31,7 @@ export type { BridgeToolSchema } from './schema-budget.ts'
 export const DEFAULT_MCP_CALL_TIMEOUT_MS = 60_000
 export const DEFAULT_MCP_MAX_CONCURRENT_CALLS = 8
 
-export interface BridgeToolResult {
-  content: Array<{ type: 'text'; text: string }>
-  isError?: boolean
-}
+export type BridgeToolResult = McpToolResult
 
 export interface McpBridgeStats {
   inFlightCalls: number
@@ -673,7 +671,7 @@ export class ReverseMcpBridge {
       ])
       if (result.isError) {
         this.failedCalls++
-        const text = result.content.map(c => c.text).join(' ')
+        const text = result.content.flatMap(c => c.type === 'text' ? [c.text] : []).join(' ')
         this.lastError = sanitizeDiagnosticText(`工具 "${name}" 返回错误：${text}`, 160)
       } else {
         this.lastError = null

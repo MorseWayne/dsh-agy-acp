@@ -3,6 +3,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
+import type { AcpRpcError } from './client.ts'
 import type { AcpUsage, SessionPromptResult } from './protocol.ts'
 import { antigravityAppDataDirs } from './transcript-usage.ts'
 
@@ -159,6 +160,22 @@ export function extractResetAtMs(text: string, nowMs = Date.now()): number | und
 export function isInvalidThinkingSignatureError(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error ?? '')
   return INVALID_THINKING_SIGNATURE_RE.test(text) || /\bINVALID_THINKING_SIGNATURE\b/.test(text)
+}
+
+/** The agy prompt RPC can wrap Google's 400 in -32603/Internal error. Only accept a
+ * standalone provider diagnostic, never assistant prose, tool output or arbitrary nested JSON. */
+export function isCorruptedThoughtSignatureRpc(error: AcpRpcError): boolean {
+  if (error.code !== -32603 && error.code !== 400) return false
+  if (error.message.length > MAX_ERROR_PAYLOAD_BYTES) return false
+  const message = error.message.slice(`ACP RPC error (${error.code}): `.length).trim()
+  const matches = (value: unknown) => typeof value === 'string' && value.length <= MAX_ERROR_PAYLOAD_BYTES &&
+    /^(?:INVALID_ARGUMENT\s*\(code 400\):\s*|Error 400, Message:\s*)Corrupted thought signature\.?\s*(?:, Status: INVALID_ARGUMENT)?$/i.test(value.trim())
+  if (matches(message)) return true
+  if (message !== 'Internal error') return false
+  const data = error.data
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return matches(data)
+  const detail = data as { details?: unknown; message?: unknown }
+  return matches(detail.details) || matches(detail.message)
 }
 
 function matchStatusError(text: string): readonly [string, string, string, string] | null {

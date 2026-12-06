@@ -420,6 +420,96 @@ function createAutomaticCatalogHarness(t: TestContext, specs: Array<{
 const hydrogen = 'gemini-4-hydrogen'
 const menuIds = (pool: AcpSessionPool) => pool.getStatus().models.map(model => model.value)
 
+test('strict preparations reuse successful effortless handshakes only for that account, model and catalog generation', async t => {
+  const { accounts, pool, adapter, calls } = createAutomaticCatalogHarness(t, [
+    { id: 'a', models: [neon, carbon], efforts: ['low'] },
+    { id: 'b', models: [neon, carbon], efforts: ['medium'] },
+  ])
+  const unknown = 'gemini-unknown'
+  const routeTo = (accountId: string) => accounts.setModelRouting({ models: {
+    [carbon]: { accountId, fallback: 'strict' }, [unknown]: { accountId, fallback: 'strict' },
+  } })
+  routeTo('b')
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  // The catalog lists Carbon but reveals thought choices only for the current model, Neon.
+  const prepare = () => adapter.prepareCall(PROVIDER_ID, carbon)
+  const model = await adapter.resolveModel(PROVIDER_ID, carbon)
+  const call = await prepare()
+  assert.equal(model.reasoning, undefined)
+  assert.equal(call.model.reasoning, undefined)
+  assert.deepEqual(calls('session/new'), ['b'])
+  for (let i = 0; i < 2; i++) assert.equal((await pool.resolveCallModelCapabilities(unknown))?.capabilities, undefined)
+  assert.deepEqual(calls('session/new'), ['b', 'b'], 'unlisted stays unknown, with its own freshness key')
+  now += 5 * 60_000 + 1
+  await prepare()
+  routeTo('a')
+  await prepare()
+  pool.evictSessionsForAccount('a')
+  await prepare()
+  pool.invalidateCatalog()
+  await prepare()
+  assert.deepEqual(calls('session/new'), ['b', 'b', 'b', 'a', 'a', 'a'])
+  assert.deepEqual(menuIds(pool), [], 'targeted reads must not publish a menu')
+  // Discovery freshness cannot satisfy explicit effort validation on the real dispatch peer.
+  await assert.rejects(async () => {
+    for await (const _ of (await prepare()).stream({ provider: PROVIDER_ID, model: carbon,
+      sessionId: fixtureSession('strict-effortless'), reasoningEffort: ReasoningEffortId('high'),
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    } as GenerateOptions)) { /* failed selection emits no answer */ }
+  }, /reasoning effort high/)
+  assert.deepEqual(calls('session/prompt'), [])
+})
+
+test('concurrent strict preflights share one handshake; cancelling one waiter or a failing handshake does not poison another call', async t => {
+  const { root, accounts, pool, calls } = createAutomaticCatalogHarness(t, [
+    { id: 'a', models: [neon, carbon], efforts: ['low'], failFile: 'simulate-failure' },
+  ])
+  accounts.setModelRouting({ models: { [carbon]: { accountId: 'a', fallback: 'strict' } } })
+  const marker = join(root, 'simulate-failure')
+  writeFileSync(marker, '')
+  await assert.rejects(pool.resolveCallModelCapabilities(carbon), /temporary catalog failure/)
+  rmSync(marker)
+  const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>()
+  const acquire = accounts.acquire.bind(accounts)
+  t.mock.method(accounts, 'acquire', async (...args: Parameters<typeof acquire>) => {
+    entered.resolve(); await gate.promise; return acquire(...args)
+  })
+  const controller = new AbortController()
+  const first = pool.resolveCallModelCapabilities(carbon, controller.signal)
+  const second = pool.resolveCallModelCapabilities(carbon)
+  await entered.promise
+  const rejected = assert.rejects(first, /withdraw first/)
+  controller.abort(new Error('withdraw first'))
+  try { await rejected } finally { gate.resolve() }
+  assert.deepEqual((await second)?.capabilities?.model.efforts, [])
+  await pool.resolveCallModelCapabilities(carbon)
+  assert.deepEqual(calls('session/new'), ['a', 'a'], 'one failed handshake, then one shared success')
+})
+
+test('when the last strict waiter leaves, an immediate replacement can probe without waiting for the abandoned lease', async t => {
+  const { accounts, pool, calls } = createAutomaticCatalogHarness(t, [
+    { id: 'a', models: [neon, carbon], efforts: ['low'] },
+  ])
+  accounts.setModelRouting({ models: { [carbon]: { accountId: 'a', fallback: 'strict' } } })
+  const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>()
+  const acquire = accounts.acquire.bind(accounts)
+  t.mock.method(accounts, 'acquire', async (...args: Parameters<typeof acquire>) => {
+    entered.resolve(); await gate.promise; return acquire(...args)
+  }, { times: 1 })
+  const controller = new AbortController()
+  const rejected = assert.rejects(pool.resolveCallModelCapabilities(carbon, controller.signal), /abandon/)
+  await entered.promise
+  controller.abort(new Error('abandon'))
+  try {
+    await rejected
+    await pool.resolveCallModelCapabilities(carbon)
+  } finally { gate.resolve() }
+  await new Promise<void>(resolve => setImmediate(resolve)) // let the abandoned lease finish
+  await pool.resolveCallModelCapabilities(carbon)
+  assert.deepEqual(calls('session/new'), ['a'])
+})
+
 test('automatic menu probes eligible accounts, caches independently and updates roster and preference scope', async t => {
   const { root, cfg, accounts, pool, adapter, calls } = createAutomaticCatalogHarness(t, [
     { id: 'a', models: [neon, carbon], efforts: ['high'] },

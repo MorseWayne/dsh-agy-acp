@@ -1,5 +1,6 @@
 import { fixturePtcSdk, fixtureUser } from './fixtures/messages.ts'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { chmodSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
@@ -11,6 +12,7 @@ import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../src/common/
 import { OVERLAPPING_NATIVE_DSH_TOOLS, ReverseMcpBridge } from '../src/mcp/server.ts'
 import { AcpAdapter } from '../src/provider/adapter.ts'
 import { detectContinuation } from '../src/provider/continuation.ts'
+import type { ReadPromptImage } from '../src/provider/prompt-builder.ts'
 import { defineAgyAcpMirrorTool } from '../src/provider/mirror-tool.ts'
 import { AcpRunStore, encodeMirrorCallId } from '../src/provider/run-store.ts'
 import { decidePermission, isDshReverseMcpToolCall, type SessionPolicy } from '../src/runtime/permission-manager.ts'
@@ -27,7 +29,7 @@ async function collectChunks(iterable: AsyncIterable<StreamChunk>): Promise<Stre
   return chunks
 }
 
-function createDelegationHarness() {
+function createDelegationHarness(readImage?: ReadPromptImage) {
   const cfg = resolveConfig({
     enabled: true,
     mcpBridge: true,
@@ -36,6 +38,7 @@ function createDelegationHarness() {
   const runs = new AcpRunStore()
   const bridges = new Map<string, ReverseMcpBridge>()
   const dshTools = [
+    ...(readImage ? [{ name: 'read_image', description: 'Read fixture image', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } }] : []),
     {
       name: 'ops_glob',
       description: 'Find files',
@@ -102,6 +105,7 @@ function createDelegationHarness() {
     getConfig: () => cfg,
     pool,
     runs,
+    readImage,
   })
   const mirrorTool = defineAgyAcpMirrorTool(runs)
   const dispose = async () => {
@@ -111,6 +115,65 @@ function createDelegationHarness() {
   }
   return { adapter, pool, runs, mirrorTool, dshTools, dispose }
 }
+
+for (const mode of ['native', 'PTC']) test(`${mode} final read_image receipt delivers exact pixels and ordered text over MCP, once`, { timeout: 10_000 }, async t => {
+  // 1×1 RGBA fixture with pixel (0x11, 0x22, 0x33, 0xff).
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQVDL+DwACFAFmBODefwAAAABJRU5ErkJggg==', 'base64')
+  const ref = { attachmentId: `sha256:${createHash('sha256').update(data).digest('hex')}`, width: 1, height: 1, bytes: data.length, mediaType: 'image/png' }
+  let reads = 0
+  const h = createDelegationHarness(async (r, signal) => {
+    reads++; assert.deepEqual(r, ref); assert.ok(signal && !signal.aborted); return { ref: r, data }
+  })
+  t.after(() => h.dispose())
+  const tools = mode === 'PTC' ? [{ name: WRAPPER_TOOL_NAME, description: 'fixture run_code', parameters: { type: 'object' } }] : h.dshTools
+  const history: unknown[] = [...(mode === 'PTC' ? [fixturePtcSdk('read_image')] : []), fixtureUser('DELEGATE_MCP_READ_IMAGE')]
+  const stream = () => collectChunks(h.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: 'receipt-image', tools, messages: history } as unknown as GenerateOptions))
+  const span = await stream()
+  const calls = span.flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+  assert.deepEqual(calls.map(c => c.name), [mode === 'PTC' ? WRAPPER_TOOL_NAME : 'read_image'])
+  if (mode === 'PTC') assert.equal(JSON.parse(calls[0]!.arguments).code, 'inspect(await tools["read_image"]({"file_path":"/fixture/not-host-io.png"}))')
+  const image = { type: 'image', attachment: { ...ref, name: '/not-a-readable-path', src: 'https://not-a-source.invalid' } }
+  const receipt = { role: 'tool', toolCallId: calls[0]!.id, content: [{ type: 'text', text: 'before' }, image, { type: 'text', text: 'after' }] }
+  history.push({ role: 'assistant', content: calls }, receipt, receipt,
+    { role: 'user', id: 'msg', source: { kind: 'agent-message' }, content: [image, { type: 'text', text: 'inbox' }] })
+  const rec = h.runs.getActiveForOwner('receipt-image')!
+  const resolve = t.mock.method(rec, 'resolveMcpCall')
+  const done = await stream()
+  const wire = JSON.parse(done.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''))
+  assert.equal(wire.isError, false)
+  assert.deepEqual(wire.content.slice(0, 3), [receipt.content[0], { type: 'image', mimeType: 'image/png', data: data.toString('base64') }, receipt.content[2]])
+  assert.equal(wire.content.length, 4); assert.match(wire.content[3].text, /agent-message.*inbox/)
+  assert.equal(done.find(c => c.type === 'finish')?.reason.kind, 'stop')
+  assert.equal(reads, 1); assert.equal(resolve.mock.callCount(), 1)
+})
+
+test('a stalled image read neither blocks a sibling receipt nor publishes after cancellation', { timeout: 10_000 }, async t => {
+  const readStarted = Promise.withResolvers<AbortSignal>()
+  const releaseRead = Promise.withResolvers<void>()
+  const h = createDelegationHarness(async (ref, signal) => {
+    readStarted.resolve(signal!); await releaseRead.promise; return { ref, data: Buffer.from([1]) }
+  })
+  t.after(async () => { releaseRead.resolve(); await h.dispose() })
+  const ac = new AbortController()
+  const history: unknown[] = [fixtureUser('DELEGATE_MCP_READ_IMAGE_PARALLEL')]
+  const stream = () => collectChunks(h.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
+    sessionId: 'stalled-image', tools: h.dshTools, messages: history, signal: ac.signal } as unknown as GenerateOptions))
+  const calls = (await stream()).flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+  assert.deepEqual(calls.map(c => c.name).sort(), ['ops_glob', 'read_image'])
+  const rec = h.runs.getActiveForOwner('stalled-image')!
+  const resolve = t.mock.method(rec, 'resolveMcpCall')
+  history.push({ role: 'assistant', content: calls }, ...calls.map(c => ({ role: 'tool', toolCallId: c.id,
+    content: c.name === 'read_image' ? [{ type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64),
+      bytes: 1, width: 1, height: 1, mediaType: 'image/png' } }] : [{ type: 'text', text: 'fast sibling' }] })))
+  const done = stream()
+  const signal = await readStarted.promise
+  assert.deepEqual(resolve.mock.calls.map(c => c.arguments[1].content), [[{ type: 'text', text: 'fast sibling' }]])
+  ac.abort(); assert.equal(signal.aborted, true)
+  assert.equal((await done).find(c => c.type === 'finish')?.reason.kind, 'aborted')
+  releaseRead.resolve()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(resolve.mock.callCount(), 1)
+})
 
 test('delegates reverse MCP calls as real DSH native tool-call steps, suppresses duplicate mirror cards, and propagates results & errors', { timeout: 10_000 }, async (t) => {
   const harness = createDelegationHarness()
@@ -294,8 +357,9 @@ for (const scenario of ['wait only', 'parallel after wait', 'native before wait'
     }
     assert.equal(resolve.mock.callCount(), expectedMcpCalls)
     const waitResult = resolve.mock.calls[0]!.arguments[1]
-    assert.equal(waitResult.content[0]?.text, '{"timedOut":false}')
-    assert.match(waitResult.content[1]!.text, /agent-message.*The child has finished its report/)
+    assert.deepEqual(waitResult.content[0], { type: 'text', text: '{"timedOut":false}' })
+    assert.ok(waitResult.content[1]?.type === 'text')
+    assert.match(waitResult.content[1].text, /agent-message.*The child has finished its report/)
     const text = step.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join('')
     assert.ok(text.startsWith('WAIT[sess_1#1]:')) // one physical ACP prompt; the peer read the real MCP response
     const observed = JSON.parse(text.slice(text.indexOf(':') + 1)) as string[]

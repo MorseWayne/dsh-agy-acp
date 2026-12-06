@@ -1,4 +1,5 @@
-import { decodeMirrorCallId, type AcpRunRecording, type DelegatedMcpResult, type MidTurnMessage } from './run-store.ts'
+import { decodeMirrorCallId, type AcpRunRecording, type MidTurnMessage } from './run-store.ts'
+import { projectToolReceipt, type HostToolReceipt } from './tool-receipt.ts'
 
 // Older DSH represented tool results as blocks in a user message. The current host uses
 // a separate tool-role message with a top-level call ID and stable message identities.
@@ -30,19 +31,9 @@ export function continuationSource(message: ContinuationMessage | undefined): st
   return kind && /^[a-z0-9_-]{1,80}$/i.test(kind) ? kind : 'unknown'
 }
 
-function formatResult(raw: unknown): string {
-  if (typeof raw === 'string') return raw
-  if (!Array.isArray(raw)) return ''
-  return raw.map((block: unknown) => {
-    if (block && typeof block === 'object' && 'type' in block && block.type === 'text' &&
-        'text' in block && typeof block.text === 'string') return block.text
-    return JSON.stringify(block)
-  }).join('\n')
-}
-
 interface ToolReceipt {
   readonly itemIndex: number
-  readonly result: DelegatedMcpResult
+  readonly result: HostToolReceipt
 }
 
 interface Continuation {
@@ -67,10 +58,7 @@ export function detectContinuation(
     firstResult = index
     if (!seenToolResults.has(parsed.itemIndex)) {
       seenToolResults.add(parsed.itemIndex)
-      toolResults.push({ itemIndex: parsed.itemIndex, result: {
-        content: [{ type: 'text', text: formatResult(content) }],
-        isError: Boolean(isError),
-      } })
+      toolResults.push({ itemIndex: parsed.itemIndex, result: projectToolReceipt(content, isError) })
     }
     return true
   }

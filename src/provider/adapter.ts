@@ -16,6 +16,7 @@ import {
   createTurnOutcomeWatcher,
   evaluateInlineWarningFallback,
   extractResetAtMs,
+  isCorruptedThoughtSignatureRpc,
   isInvalidThinkingSignatureError,
 } from '../acp/turn-outcome.ts'
 import { mapContextUsage } from '../acp/usage.ts'
@@ -41,6 +42,7 @@ import { policyKey, SessionPolicyChangedError } from '../runtime/permission-mana
 import { EgressBlockedError } from '../runtime/egress-guard.ts'
 import { formatCatalogProbeError, UnsupportedModelError, type AcpSessionPool, type ManagedAcpSession } from '../runtime/session-pool.ts'
 import { continuationSource, detectContinuation, type ContinuationMessage } from './continuation.ts'
+import { prepareMcpReceipt, receiptImageBudget } from './tool-receipt.ts'
 import { createPreEditLocator, compactDisplayInput } from './mirror-tool.ts'
 import {
   buildAuxiliaryPromptBlocks,
@@ -614,16 +616,22 @@ export class AcpAdapter extends LlmAdapter {
           }
           let forceInvalidate = false
           let evictCorruptedSession = false
+          const corruptRpc = err instanceof AcpRpcError && isCorruptedThoughtSignatureRpc(err)
           if (signal?.aborted || rec.isCancelled) {
             // Cancellation can reject session/prompt with a generic RPC/process error.
             // Keep normal transport cleanup below, without counting an account failure.
-          } else if (!(err instanceof AcpProcessExitError) && isInvalidThinkingSignatureError(error)) {
+          } else if (!(err instanceof AcpProcessExitError) && (isInvalidThinkingSignatureError(error) || (corruptRpc && session.resumed))) {
             this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, error)
             evictCorruptedSession = true
             error = acpError(
               'Antigravity 历史会话中的 thinking 签名已失效（INVALID_THINKING_SIGNATURE），已自动重置原生会话，下条消息将携带摘要重建新会话。',
               'INVALID_THINKING_SIGNATURE',
             )
+          } else if (corruptRpc) {
+            // A fresh binding has no restored history to retire. Never loop through replacements
+            // (or penalize an account) for this upstream rejection.
+            error = acpError('Antigravity 拒绝了本轮思考签名；没有重放请求或更换账号。', 'ACP_THOUGHT_SIGNATURE')
+            this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, error)
           } else if (!(err instanceof AcpProcessExitError) && isTosViolationError(error)) {
             this.deps.pool.reportAccountFailure(session.accountId, targetModel, error)
             forceInvalidate = true
@@ -666,10 +674,22 @@ export class AcpAdapter extends LlmAdapter {
   }
 
   private deliverToolResults(rec: AcpRunRecording, continuation: NonNullable<ReturnType<typeof detectContinuation>>): void {
+    const reserve = receiptImageBudget()
+    const imageCapable = this.recordingSessions.get(rec)?.session.promptCapabilities?.image === true
     rec.acknowledgeToolResults()
     rec.collectMidTurnMessages(continuation.midTurnMessages)
     for (const { itemIndex, result } of continuation.toolResults) {
-      if (rec.canResolveMcpCall(itemIndex)) this.resolveMcpReceipt(rec, itemIndex, result)
+      const item = rec.items[itemIndex]
+      if (item?.kind !== 'mcp-call' || !rec.canResolveMcpCall(itemIndex) || item.call.receiptRead) continue
+      const prepared = prepareMcpReceipt(result, item.call.name, imageCapable, this.deps.readImage, reserve,
+        () => (item.call.receiptRead = new AbortController()).signal)
+      if (prepared instanceof Promise) {
+        // Do not block the ACP stream or sibling text receipts on attachment I/O.
+        // Timeout/disconnect/turn end invalidates this call even if the backend finishes late.
+        void prepared.then(receipt => {
+          if (rec.canResolveMcpCall(itemIndex)) this.resolveMcpReceipt(rec, itemIndex, receipt)
+        })
+      } else this.resolveMcpReceipt(rec, itemIndex, prepared)
     }
     const queued = rec.undeliveredMidTurnMessages().at(-1)
     if (queued) this.logContinuation(rec, queued.source, 'continue', 'queued')

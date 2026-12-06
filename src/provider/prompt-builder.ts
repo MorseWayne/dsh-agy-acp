@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { copyBoundedText } from '../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../acp/protocol.ts'
-import { MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME } from '../common/types.ts'
+import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../common/types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
 export interface PromptMessage {
   readonly role: string
-  readonly source?: { readonly kind?: string }
+  readonly source?: { readonly kind?: string; readonly provider?: string; readonly form?: string }
   readonly toolCallId?: unknown
+  readonly isError?: boolean
   readonly content: readonly HostBlock[]
 }
 
@@ -143,29 +144,46 @@ export function prepareAuxiliarySystemPrompt(
  * Because ACP sessions are persistent, earlier turns live inside `agy acp`.
  */
 interface PromptPlan { prefix: PromptContentBlock[]; parts: Array<string | HostImageBlock | HostFileBlock> }
+
+function isRelay(msg: PromptMessage): boolean {
+  return msg.source?.form === 'relay' || msg.source?.kind === 'agent-message'
+}
+
+/** DSH retains assistant provenance even when it removes another provider's private replay state.
+ * An assistant reply from us is the durable boundary: agy already knows that part of the chat.
+ * Never infer a provider from a model name, tools, or user text in legacy/unattributed messages. */
+function foreignHistoryGap(messages: readonly PromptMessage[], end: number): PromptMessage[] {
+  let start = end
+  let hasForeignReply = false
+  while (start > 0) {
+    const msg = messages[start - 1]!
+    if (msg.role === 'assistant') {
+      if (msg.source?.kind !== 'model' || !msg.source.provider || msg.source.provider === PROVIDER_ID) break
+      hasForeignReply = true
+    }
+    start--
+  }
+  if (!hasForeignReply) return []
+  const gap = messages.slice(start, end).filter(m => m.role === 'assistant' || m.role === 'tool' ||
+    (m.role === 'user' && (!m.source?.kind || m.source.kind === 'user' || m.source.kind === 'user-question-reply' ||
+      isRelay(m) || isLegacyToolResultOnlyMessage(m))))
+  // Tool receipts before the first foreign user/assistant belong to the preceding native step,
+  // even when a runtime snapshot appeared between that step and its receipt.
+  return gap.slice(gap.findIndex(m => m.role === 'assistant' || (m.role === 'user' && !isLegacyToolResultOnlyMessage(m))))
+}
+
 function planPrompt(messages: readonly PromptMessage[], isFirstTurn: boolean, digestBudgetChars: number): PromptPlan {
   // System messages are forwarded via <host_system_instructions>, never treated as prior conversation turns.
   const conversationMessages = messages.filter((m): m is PromptMessage => Boolean(m) && m.role !== 'system')
-  const trailingUsers: PromptMessage[] = []
-  for (let i = conversationMessages.length - 1; i >= 0; i--) {
-    const msg = conversationMessages[i]
-    if (!msg) continue
-    if (msg.role === 'assistant' || msg.role === 'tool') {
-      break
-    }
-    if (msg.role === 'user') {
-      if (isLegacyToolResultOnlyMessage(msg)) {
-        break
-      }
-      trailingUsers.unshift(msg)
-    }
-  }
+  const tailStart = conversationMessages.findLastIndex(m => m.role === 'assistant' || m.role === 'tool' ||
+    (m.role === 'user' && isLegacyToolResultOnlyMessage(m))) + 1
+  const trailingUsers = conversationMessages.slice(tailStart).filter(m => m.role === 'user')
 
   const blocks: PromptContentBlock[] = []
 
   // On first bind with pre-existing DSH history, prepend a budget-aware transcript digest.
-  if (isFirstTurn && conversationMessages.length > trailingUsers.length) {
-    const earlier = conversationMessages.slice(0, conversationMessages.length - trailingUsers.length)
+  if (isFirstTurn && tailStart > 0) {
+    const earlier = conversationMessages.slice(0, tailStart)
     const digest = buildConversationDigest(earlier, digestBudgetChars)
     if (digest) {
       blocks.push({
@@ -173,6 +191,10 @@ function planPrompt(messages: readonly PromptMessage[], isFirstTurn: boolean, di
         text: `<prior_conversation_digest>\n${digest}\n</prior_conversation_digest>\n`,
       })
     }
+  } else if (!isFirstTurn) {
+    const gap = buildConversationDigest(foreignHistoryGap(conversationMessages, tailStart), digestBudgetChars)
+    if (gap) blocks.push({ type: 'text', text: 'Conversation history from another DSH provider, not a new request. '
+      + 'Tool calls and results below describe past actions; do not replay them.\n' + JSON.stringify(gap) })
   }
 
   const parts: PromptPlan['parts'] = []
@@ -377,7 +399,7 @@ function formatMessageForDigest(msg: PromptMessage, maxTextChars = MAX_OLDER_DIG
   if (msg.role === 'tool') {
     const body = extractBlocksPlainText(msg.content).trim()
     if (!body) return ''
-    return `[tool_result]: ${clipHeadTail(body, MAX_DIGEST_TOOL_RESULT_CHARS)}`
+    return `[${msg.isError ? 'tool_error' : 'tool_result'}]: ${clipHeadTail(body, MAX_DIGEST_TOOL_RESULT_CHARS)}`
   }
 
   const pieces: string[] = []
@@ -393,12 +415,13 @@ function formatMessageForDigest(msg: PromptMessage, maxTextChars = MAX_OLDER_DIG
       pieces.push(formatToolCallForDigest(part.name, part.arguments))
     } else if (part.type === 'tool-result') {
       const body = extractBlocksPlainText(part.content).trim()
-      if (body) pieces.push(`[tool_result]: ${clipHeadTail(body, MAX_DIGEST_TOOL_RESULT_CHARS)}`)
+      if (body) pieces.push(`[${part.isError ? 'tool_error' : 'tool_result'}]: ${clipHeadTail(body, MAX_DIGEST_TOOL_RESULT_CHARS)}`)
     }
   }
 
   if (pieces.length === 0) return ''
-  return `[${msg.role}]: ${pieces.join('\n')}`
+  const speaker = msg.role === 'user' && isRelay(msg) ? 'agent relay' : msg.role
+  return `[${speaker}]: ${pieces.join('\n')}`
 }
 
 function formatToolCallForDigest(name: string, rawArgs: string): string {

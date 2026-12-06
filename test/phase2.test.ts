@@ -397,13 +397,16 @@ test('HTTP accounts/egress/check enforces JSON Content-Type, validates accountId
 
 test('ReverseMcpBridge enforces per-call timeout with AbortSignal, caps concurrency, and records sanitized stats', async () => {
   let slowAborted = false
+  let timeoutMs = 60
+  let heldCount = 0
+  const bothEntered = Promise.withResolvers<void>()
   let releaseHold!: () => void
   const holdPromise = new Promise<void>((resolve) => {
     releaseHold = resolve
   })
 
   const bridge = new ReverseMcpBridge({
-    callTimeoutMs: 60,
+    callTimeoutMs: () => timeoutMs,
     maxConcurrentCalls: 2,
     listTools: () => [
       { name: 'slow_tool' },
@@ -419,6 +422,7 @@ test('ReverseMcpBridge enforces per-call timeout with AbortSignal, caps concurre
         return await new Promise(() => {})
       }
       if (name === 'hold_tool') {
+        if (++heldCount === 2) bothEntered.resolve()
         await holdPromise
         return { content: [{ type: 'text', text: 'held ok' }] }
       }
@@ -447,6 +451,7 @@ test('ReverseMcpBridge enforces per-call timeout with AbortSignal, caps concurre
     return (await res.json()) as { result?: unknown; error?: { code: number; message: string } }
   }
 
+  let holds: Promise<Awaited<ReturnType<typeof callRpc>>[]> | undefined
   try {
     // 1. Slow tool times out with code -32001, aborts signal, and releases inFlightCalls slot
     const timedOut = await callRpc(1, 'slow_tool')
@@ -457,16 +462,17 @@ test('ReverseMcpBridge enforces per-call timeout with AbortSignal, caps concurre
     assert.match(bridge.getStats().lastError ?? '', /超时/)
 
     // 2. Concurrency limit (maxConcurrentCalls = 2): 3rd concurrent call rejects immediately with -32005
-    const p1 = callRpc(2, 'hold_tool')
-    const p2 = callRpc(3, 'hold_tool')
-    await new Promise((r) => setTimeout(r, 20))
+    // Wait for admission, not wall-clock HTTP scheduling under parallel suite load.
+    timeoutMs = 10_000
+    holds = Promise.all([callRpc(2, 'hold_tool'), callRpc(3, 'hold_tool')])
+    await Promise.race([bothEntered.promise, holds.then(() => assert.fail('calls ended before reaching the hold barrier'))])
     assert.equal(bridge.getStats().inFlightCalls, 2)
 
     const p3 = await callRpc(4, 'hold_tool')
     assert.equal(p3.error?.code, -32005)
     releaseHold()
-    const [r1, r2] = await Promise.all([p1, p2])
-    assert.ok(r1.result && r2.result)
+    const held = await holds
+    assert.ok(held.every(r => r.result))
     assert.equal(bridge.getStats().inFlightCalls, 0)
 
     // 3. Tool exception redacts credentials from JSON-RPC error and lastError
@@ -476,6 +482,7 @@ test('ReverseMcpBridge enforces per-call timeout with AbortSignal, caps concurre
     assert.equal(bridge.getStats().totalCalls, 5)
   } finally {
     releaseHold()
+    await holds?.catch(() => {})
     await bridge.dispose()
   }
 })

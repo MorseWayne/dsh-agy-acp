@@ -6,6 +6,7 @@ import type { AcpToolCallContentEntry, AcpToolCallUpdate, AcpUsage, SessionUpdat
 import { mergeCallUsage, type CallUsage, type CallUsageSource } from '../acp/transcript-usage.ts'
 import { PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
 import { structuredTerminalExitCode } from '../common/mirror-presentation.ts'
+import type { McpToolResult } from '../common/mcp-result.ts'
 import { dshReverseMcpToolName, isDshReverseMcpToolCall } from '../runtime/permission-manager.ts'
 
 export interface NormalizedLocation {
@@ -36,10 +37,7 @@ export interface ToolCompletionResult {
   runError?: string
 }
 
-export interface DelegatedMcpResult {
-  content: Array<{ type: 'text'; text: string }>
-  isError?: boolean
-}
+export type DelegatedMcpResult = McpToolResult
 
 export interface MidTurnMessage {
   readonly key: string
@@ -58,6 +56,8 @@ export interface PendingMcpCall {
   resolve: (result: DelegatedMcpResult) => void
   reject: (err: Error) => void
   cleanupAbort?: () => void
+  /** Exists only while preparing an attachment for this exact MCP call. */
+  receiptRead?: AbortController
 }
 
 export type RunItem =
@@ -243,7 +243,7 @@ export class AcpRunRecording {
 
   canResolveMcpCall(itemIndex: number): boolean {
     const call = this.mcpCalls.get(itemIndex)
-    return Boolean(call?.emitted && !call.settled)
+    return Boolean(call?.emitted && !call.settled && !this.diagnostics.responded)
   }
 
   collectMidTurnMessages(messages: readonly MidTurnMessage[]): void {
@@ -375,6 +375,8 @@ export class AcpRunRecording {
         const onAbort = (): void => {
           if (call.settled) return
           call.settled = true
+          call.receiptRead?.abort()
+          call.receiptRead = undefined
           call.cleanupAbort = undefined
           const reason = signal.reason instanceof Error ? signal.reason : new Error('Delegated MCP call aborted')
           call.reject(reason)
@@ -399,6 +401,10 @@ export class AcpRunRecording {
     call.outcomeOrder = ++this.eventOrder
     if (call.receipt === 'success' && call.name === 'send_message') this.conclusionOrder = call.outcomeOrder
     call.resolve(result)
+    // Do not retain the settled promise (and its potentially large base64 payload)
+    // via its resolver functions in the replay/diagnostics recording.
+    call.resolve = call.reject = () => {}
+    call.receiptRead = undefined
     this.wakeAll()
     return true
   }
@@ -407,6 +413,8 @@ export class AcpRunRecording {
     const call = this.mcpCalls.get(itemIndex)
     if (!call || call.settled) return false
     call.settled = true
+    call.receiptRead?.abort()
+    call.receiptRead = undefined
     call.cleanupAbort?.()
     call.cleanupAbort = undefined
     call.receipt = 'failed'
@@ -421,6 +429,8 @@ export class AcpRunRecording {
     for (const call of this.mcpCalls.values()) {
       if (call.settled) continue
       call.settled = true
+      call.receiptRead?.abort()
+      call.receiptRead = undefined
       call.cleanupAbort?.()
       call.cleanupAbort = undefined
       call.reject(error)

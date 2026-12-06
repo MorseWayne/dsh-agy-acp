@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createAssistantMessage, type Message, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { AcpClient, AcpRpcError } from '../src/acp/client.ts'
+import { isCorruptedThoughtSignatureRpc } from '../src/acp/turn-outcome.ts'
+import { resolveConfig } from '../src/common/config.ts'
+import { PROVIDER_ID } from '../src/common/types.ts'
+import { AcpAdapter } from '../src/provider/adapter.ts'
+import { buildPromptBlocks, type PromptMessage } from '../src/provider/prompt-builder.ts'
+import { AcpRunStore } from '../src/provider/run-store.ts'
+import { SessionIndex } from '../src/runtime/session-index.ts'
+import { AcpSessionPool } from '../src/runtime/session-pool.ts'
+import { fixtureAssistant, fixtureSession, fixtureUser } from './fixtures/messages.ts'
+import { createFixtureAccountProvider, fakeHost } from './fixtures/session-policy.ts'
+
+const binary = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
+const sessionId = fixtureSession('offline-continuity')
+const model = 'gemini-4-neon'
+
+function harness(t: TestContext) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'agy-continuity-'))
+  const cfg = resolveConfig({ enabled: true, requestTimeoutMs: 5000 })
+  const accounts = createFixtureAccountProvider({ FAKE_SESSION_STORE_FILE: path.join(dir, 'fake-native.json'), HOME: dir })
+  const index = new SessionIndex({ filePath: path.join(dir, 'index.json') })
+  const pool = new AcpSessionPool({ ...fakeHost, accountProvider: accounts, sessionIndex: index, getConfig: () => cfg, resolveBin: () => binary })
+  const adapter = new AcpAdapter({ pool, runs: new AcpRunStore(), getConfig: () => cfg })
+  t.after(() => { pool.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt')
+  const turn = async (messages: Message[]) => {
+    const chunks: StreamChunk[] = []
+    for await (const c of adapter.stream({ provider: PROVIDER_ID, model, sessionId, messages })) chunks.push(c)
+    return { finish: chunks.find(c => c.type === 'finish')?.reason, text: chunks.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join('') }
+  }
+  return { pool, accounts, index, prompts, turn }
+}
+
+for (const restored of [false, true]) {
+  test(`DSH → foreign provider → agy imports the unseen turns once on a ${restored ? 'restored' : 'live'} session`, async t => {
+    const { pool, prompts, turn } = harness(t)
+    const history: Message[] = [fixtureUser('already in native history')]
+    const first = await turn(history)
+    assert.equal(first.finish?.kind, 'stop')
+    history.push(fixtureAssistant(first.text), fixtureUser('Use port 4173.'),
+      createAssistantMessage({ source: { provider: 'other', model: 'same-model-name' }, content: [{ type: 'text', text: 'Confirmed: port 4173.' }] }),
+      fixtureUser('Continue with that port.'))
+    if (restored) pool.invalidate(sessionId) // close the connection, retaining its persisted binding
+    const second = await turn(history)
+    assert.equal(second.finish?.kind, 'stop')
+    const args = prompts.mock.calls[1]!.arguments[0]
+    assert.equal(args.sessionId, prompts.mock.calls[0]!.arguments[0].sessionId)
+    assert.equal(Boolean(pool.getStatus().sessions[0]?.resumed), restored)
+    assert.equal(args.prompt.length, 2)
+    assert.match(JSON.stringify(args.prompt[0]), /Use port 4173/)
+    assert.match(JSON.stringify(args.prompt[0]), /Confirmed: port 4173/)
+    assert.doesNotMatch(JSON.stringify(args.prompt[0]), /already in native history|Continue with that port/)
+    assert.deepEqual(args.prompt[1], { type: 'text', text: 'Continue with that port.' })
+    await turn([...history, fixtureAssistant(second.text), fixtureUser('Next.')])
+    assert.deepEqual(prompts.mock.calls[2]!.arguments[0].prompt, [{ type: 'text', text: 'Next.' }])
+    assert.equal(prompts.mock.callCount(), 3)
+  })
+}
+
+test('a provider gap carries bounded historical tool facts, not executable tool calls or stale host prompts', () => {
+  const text = (role: string, value: string, source?: PromptMessage['source']): PromptMessage =>
+    ({ role, source, content: [{ type: 'text', text: value }] })
+  const foreign = { kind: 'model', provider: 'other' }
+  const messages: PromptMessage[] = [fixtureAssistant('old reply'), text('user', 'stale snapshot', { kind: 'runtime-context' }), text('tool', 'old native receipt'),
+    text('user', 'deploy?'), text('user', 'stale status', { kind: 'runtime-context' }), text('developer', 'stale declarations'),
+    text('user', 'port 4173', { kind: 'user-question-reply' }), text('user', 'port available', { kind: 'agent-message', form: 'relay' }),
+    { role: 'assistant', source: foreign, content: [{ type: 'tool-call', name: 'bash', id: 'c1' as never, arguments: '{"command":"npm test"}' }] },
+    text('tool', 'passed' + 'x'.repeat(30_000)), text('assistant', 'tests passed', foreign), text('user', 'next')]
+  const blocks = buildPromptBlocks(messages, false)
+  assert.deepEqual(blocks.map(b => b.type), ['text', 'text'])
+  assert.match(JSON.stringify(blocks[0]), /tool_call: bash/)
+  assert.match(JSON.stringify(blocks[0]), /tool_result.*passed/)
+  assert.match(JSON.stringify(blocks[0]), /\[user\]: port 4173/)
+  assert.match(JSON.stringify(blocks[0]), /\[agent relay\]: port available/)
+  assert.doesNotMatch(JSON.stringify(blocks[0]), /old native receipt|stale status|stale declarations/)
+  assert.ok(JSON.stringify(blocks[0]).length < 2000)
+  assert.equal(buildPromptBlocks(messages, true).length, 2) // new sessions only need the normal digest
+  assert.deepEqual(buildPromptBlocks([text('assistant', 'unattributed legacy reply'), text('user', 'next')], false), [blocks[1]])
+  const failed = buildPromptBlocks(messages.map(m => m.role === 'tool' ? { ...m, isError: true } : m), false)
+  assert.match(JSON.stringify(failed[0]), /\[tool_error\]: passed/)
+})
+
+test('recognize only the bounded agy RPC diagnostic, not general 400/500 errors or quoted content', () => {
+  const detail = 'INVALID_ARGUMENT (code 400): Corrupted thought signature'
+  for (const data of [detail, { details: detail }, { message: detail }]) {
+    assert.equal(isCorruptedThoughtSignatureRpc(new AcpRpcError(-32603, 'Internal error', data)), true)
+  }
+  for (const data of [{ details: detail.replace('400', '500') }, { details: 'INVALID_ARGUMENT (code 400): invalid model' },
+    { message: `someone quoted '${detail}'` }, { toolResult: detail }, { details: ' '.repeat(20_000) + detail }]) {
+    assert.equal(isCorruptedThoughtSignatureRpc(new AcpRpcError(-32603, 'Internal error', data)), false)
+  }
+  assert.equal(isCorruptedThoughtSignatureRpc(new AcpRpcError(429, 'Internal error', { details: detail })), false)
+})
+
+test('a corrupted resumed binding is retired without replay, account switching or repeated retirement of a fresh session', async t => {
+  const { pool, index, prompts, accounts, turn } = harness(t)
+  const accountFailure = t.mock.method(accounts, 'reportFailure')
+  await turn([fixtureUser('start')])
+  assert.ok(index.get(sessionId))
+  pool.invalidate(sessionId)
+  const marker = fixtureUser('TEST_CORRUPT_SIGNATURE_RPC')
+  const broken = await turn([marker])
+  assert.equal(broken.finish?.kind, 'error')
+  assert.equal(broken.finish.failure?.code, 'INVALID_THINKING_SIGNATURE')
+  assert.equal(prompts.mock.callCount(), 2)
+  assert.equal(index.get(sessionId), undefined)
+  assert.equal(pool.getStatus().activeSessions, 0)
+  const fresh = await turn([marker])
+  assert.equal(fresh.finish?.kind, 'error')
+  assert.equal(fresh.finish.failure?.code, 'ACP_THOUGHT_SIGNATURE')
+  assert.ok(index.get(sessionId))
+  assert.equal(pool.getStatus().activeSessions, 1)
+  assert.equal(pool.getStatus().sessions[0]?.resumed, undefined)
+  assert.equal(prompts.mock.callCount(), 3)
+  assert.equal(accountFailure.mock.callCount(), 0)
+})

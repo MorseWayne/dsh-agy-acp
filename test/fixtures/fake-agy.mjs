@@ -325,6 +325,12 @@ async function handleRequest(id, method, params) {
       .map((b) => b.text)
       .join('\n')
 
+    if (promptText === 'TEST_CORRUPT_SIGNATURE_RPC') {
+      send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Internal error',
+        data: { details: 'INVALID_ARGUMENT (code 400): Corrupted thought signature' } } })
+      return
+    }
+
     if (promptText.includes('MANY_AUX_DIAGNOSTIC_TOOLS')) {
       for (let i = 0; i < 258; i++) sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: `private-${i}`, status: 'completed' })
       for (const i of [0, 257]) sendUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: `private-${i}`, status: 'failed' })
@@ -451,6 +457,16 @@ async function handleRequest(id, method, params) {
           }),
         })
         return await res.json()
+      }
+
+      if (promptText.includes('DELEGATE_MCP_READ_IMAGE')) {
+        const pending = callMcp(1, 'read_image', { file_path: '/fixture/not-host-io.png' })
+        if (promptText.includes('PARALLEL')) await callMcp(2, 'ops_glob', { pattern: ['fixture'] })
+        const response = await pending
+        // Expose only this tiny synthetic receipt for the wire-level test.
+        sendUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(response.result ?? response.error) } })
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+        return
       }
 
       const deliveryCase = /\bDELEGATE_MCP_TERMINAL_SEND:([\w-]+)/.exec(promptText)?.[1]
