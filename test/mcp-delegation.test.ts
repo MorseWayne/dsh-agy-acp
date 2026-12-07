@@ -644,6 +644,26 @@ test('restricted subagent without agy_acp_tool still delegates reverse MCP tools
   assert.equal(noToolSpan.find((c) => c.type === 'finish')?.reason.kind, 'stop')
 })
 
+test('a late delegated receipt after workspace invalidation cannot restart the prompt', async t => {
+  const h = createDelegationHarness()
+  t.after(() => h.dispose())
+  const sessionId = 'retired-target'
+  const messages: unknown[] = [fixtureUser('DELEGATE_MCP_SINGLE')]
+  const stream = () => collectChunks(h.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
+    tools: h.dshTools, messages, sessionId } as unknown as GenerateOptions))
+  const first = await stream()
+  const call = first.flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])[0]!
+  h.pool.workspaceChanged(sessionId)
+  h.runs.closeOwnerTurn(sessionId)
+  messages.push({ role: 'assistant', content: [call] }, { role: 'tool', toolCallId: call.id,
+    content: [{ type: 'text', text: 'late result' }] })
+  const open = t.mock.method(h.pool, 'getOrCreateSession')
+  const finish = (await stream()).find(c => c.type === 'finish')
+  assert.ok(finish?.reason.kind === 'aborted')
+  assert.equal(finish.reason.failure?.code, 'ACP_STALE_RECEIPT')
+  assert.equal(open.mock.callCount(), 0)
+})
+
 test('restricted PTC subagent delegates MCP via run_code without emitting unavailable agy_acp_tool mirror calls', { timeout: 10_000 }, async (t) => {
   const harness = createDelegationHarness()
   t.after(() => harness.dispose())

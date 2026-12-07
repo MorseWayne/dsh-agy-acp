@@ -43,7 +43,7 @@ import { isQuotaOrRateLimitError, isTosViolationError } from '../runtime/account
 import { policyKey, SessionPolicyChangedError } from '../runtime/permission-manager.ts'
 import { EgressBlockedError } from '../runtime/egress-guard.ts'
 import { formatCatalogProbeError, UnsupportedModelError, type AcpSessionPool, type ManagedAcpSession } from '../runtime/session-pool.ts'
-import { continuationSource, detectContinuation, type ContinuationMessage } from './continuation.ts'
+import { continuationSource, detectContinuation, endsWithAcpReceipt, type ContinuationMessage } from './continuation.ts'
 import { prepareMcpReceipt, receiptImageBudget } from './tool-receipt.ts'
 import { createPreEditLocator, compactDisplayInput } from './mirror-tool.ts'
 import {
@@ -255,6 +255,12 @@ export class AcpAdapter extends LlmAdapter {
     const continuationMessages = options.messages as readonly ContinuationMessage[]
     const rec = this.deps.runs.getContinuationForOwner(sessionKey)
     const continuation = detectContinuation(continuationMessages, rec, rec ? this.deps.runs.hasHostTurn(rec) : false)
+    if (!continuation && endsWithAcpReceipt(continuationMessages)) {
+      yield { type: 'finish', reason: { kind: 'aborted', failure: {
+        code: 'ACP_STALE_RECEIPT', message: '此工具回执对应的 ACP 步骤已结束，未重新执行。'
+      } } }
+      return
+    }
     let messages = options.messages as readonly PromptMessage[]
     let recoveryPolicy: string | undefined
     if (rec && continuation) {

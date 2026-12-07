@@ -31,6 +31,16 @@ export function continuationSource(message: ContinuationMessage | undefined): st
   return kind && /^[a-z0-9_-]{1,80}$/i.test(kind) ? kind : 'unknown'
 }
 
+/** A delayed ACP receipt alone cannot start another prompt after its recording was retired. */
+export function endsWithAcpReceipt(messages: readonly ContinuationMessage[]): boolean {
+  const last = messages.findLast(message => message.role !== 'developer' && message.role !== 'system' && !isStepSnapshot(message))
+  if (!last) return false
+  const isAcpId = (id: unknown) => typeof id === 'string' && decodeMirrorCallId(id) !== null
+  if (last.role === 'tool') return isAcpId(last.toolCallId)
+  return last.role === 'user' && last.content.length > 0 &&
+    last.content.every(block => block.type === 'tool-result' && isAcpId(block.toolCallId))
+}
+
 interface ToolReceipt {
   readonly itemIndex: number
   readonly result: HostToolReceipt
