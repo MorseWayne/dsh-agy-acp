@@ -126,9 +126,9 @@ test('presentMirrorCall / presentMirrorResult project diff and generic cards acc
       isError: false,
     }),
     {
-      card: 'diff',
-      title: 'Edit src/app.ts',
-      diffs: [{ path: 'src/app.ts', oldText: 'const a = 1', newText: 'const a = 2' }],
+      card: 'generic',
+      title: 'Proposed edit · src/app.ts · 1 edit',
+      content: [{ type: 'text', text: 'src/app.ts\nBefore | const a = 1\nAfter  | const a = 2' }, { type: 'text', text: 'ok' }],
     },
   )
 

@@ -6,7 +6,6 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
   defineTool,
   type DiffCallView,
-  type DiffResultView,
   type FileDiff,
   type FileLocation,
   type GenericCallView,
@@ -28,15 +27,23 @@ import {
 import {
   asRecord,
   classifyMirrorToolKind,
-  EDIT_TOOL_NAMES,
+  editChunks,
+  editLineRange,
+  editSegmentCount,
+  editSegments,
+  isMirrorEdit,
+  inputEditPreview,
+  unknownEditReceipt,
+  proposedEditLabel,
   extractAcpContentDiffs,
   extractCommandDescription,
   extractCommandFromInput,
   extractCwdFromInput,
   extractExitCodeFromText,
   extractHttpStatusFromText,
-  extractInputFileDiffs,
   extractMirrorFilePath,
+  formatDiffExcerpt,
+  recordedDiffPreview,
   firstNumber,
   firstString,
   MAX_DIFF_FILES,
@@ -71,7 +78,7 @@ export interface MirrorToolInput {
 }
 
 interface MirrorResultMeta {
-  output: string
+  output?: string
   isError: boolean
   exitCode?: number
   signal?: string
@@ -81,6 +88,9 @@ interface MirrorResultMeta {
   input?: unknown
   locations?: NormalizedLocation[]
   diffs?: FileDiff[]
+  diffSource?: string
+  diffPreview?: string
+  proposedPreview?: string
   httpStatus?: number
   webSources?: WebSource[]
 }
@@ -138,6 +148,44 @@ export function compactDisplayInput(raw: unknown, maxBytes = MAX_DISPLAY_INPUT_B
     if (Buffer.byteLength(JSON.stringify(compact)) > maxBytes) delete compact[key]
   }
   return Object.keys(compact).length ? compact : undefined
+}
+
+const EDIT_MIRROR_BYTES = 4096
+const MAX_MIRROR_PATH_BYTES = 512
+
+// rawInput/args here have already passed the ACP recording's node and text budgets.
+export function largeEditPresentation(tc: MergedToolCall) {
+  if (!isMirrorEdit(tc.name, tc.kind)) return
+  const raw = tc.rawInput ?? tc.args
+  if (raw === undefined || Buffer.byteLength(JSON.stringify(raw)) <= EDIT_MIRROR_BYTES) {
+    // Even a small call can carry the entire body again in its title or repeated locations.
+    let overhead = tc.title ? Buffer.byteLength(JSON.stringify(tc.title)) : 0
+    for (const loc of tc.locations ?? []) {
+      if (overhead > EDIT_MIRROR_BYTES) break
+      overhead += Buffer.byteLength(JSON.stringify(loc))
+    }
+    if (overhead <= EDIT_MIRROR_BYTES) return
+  }
+  const input = asRecord(raw)
+  const path = extractMirrorFilePath(input, tc.locations)
+  // Never turn a shortened filename into a navigation target.
+  const safePath = path && Buffer.byteLength(JSON.stringify(path)) <= MAX_MIRROR_PATH_BYTES &&
+    !path.startsWith('[Earlier output truncated]') && !'[Earlier output truncated]\n\n'.startsWith(path) ? path : undefined
+  const locations = tc.locations?.filter(loc => loc.path === safePath).slice(0, 4)
+  const segments = editSegments(input, tc.name)
+  const range = segments[0] ?? editLineRange(input)
+  const line = locations?.[0]?.line ?? range.start
+  const count = editChunks(input) ? tc.editChunkCount : editSegmentCount(input, tc.name)
+  return {
+    input: {
+      bodyOmitted: true,
+      ...(safePath ? { Path: safePath } : path ? { pathLabel: '…' + fitText(path.slice(-80), 192, true) } : {}),
+      ...(safePath && line ? { StartLine: line } : {}),
+      ...(safePath && line && range.end && range.end >= line ? { EndLine: range.end } : {}),
+      ...(count !== undefined ? { editCount: count } : {}),
+    },
+    ...(locations?.length ? { locations } : {}),
+  }
 }
 
 function classifyToolKind(tool?: string, rawKind?: string): ToolCallKind {
@@ -240,32 +288,43 @@ export function locateUniqueSnippetLine(filePath: string, snippet: string, from 
   return text === undefined ? undefined : uniqueSnippetLine(text, snippet, from, to)
 }
 
-function extractFileDiffs(
-  tool: string | undefined,
-  input: Record<string, unknown> | null,
-  locations?: readonly NormalizedLocation[],
-): FileDiff[] {
-  return extractInputFileDiffs(tool, input, locations)
-}
+// DSH's FileDiff has no offset or completeness field. Keep excerpts as labelled text
+// so host/client diff widgets cannot renumber them from 1 or compute misleading totals.
+function projectAcpDiffs(frame: NonNullable<MergedToolCall['diffFrame']>): Pick<MirrorResultMeta, 'diffs' | 'diffPreview' | 'locations'> {
+  const diffs = extractAcpContentDiffs(frame.entries)
+  const incomplete = frame.incomplete
+  if (!diffs.length) return {}
+  const overflow = frame.entries.filter(c => c?.type === 'diff').length > diffs.length
+  if (!incomplete && !overflow && diffs.every(d => Buffer.byteLength(JSON.stringify(d)) <= EDIT_MIRROR_BYTES) &&
+      Buffer.byteLength(JSON.stringify(diffs)) <= MAX_META_DIFF_BYTES) return { diffs }
 
-function boundDiffsForMeta(
-  diffs: readonly FileDiff[],
-): Array<{ path: string; oldText: string | null; newText: string }> | undefined {
-  if (diffs.length === 0) return undefined
-  const out: FileDiff[] = []
-  let budget = MAX_META_DIFF_BYTES
-  for (const d of diffs.slice(0, MAX_DIFF_FILES)) {
-    if (budget < 128) break
-    const pathText = fitText(d.path, Math.min(1024, budget))
-    budget -= Buffer.byteLength(pathText)
-    const half = Math.max(64, Math.floor(budget / 2))
-    const oldText = d.oldText === null ? null : fitText(d.oldText, half)
-    if (oldText !== null) budget -= Buffer.byteLength(oldText)
-    const newText = fitText(d.newText, Math.max(64, budget))
-    budget -= Buffer.byteLength(newText)
-    out.push({ path: pathText, oldText, newText })
+  const parts: string[] = []
+  let budget = MAX_META_DIFF_BYTES - 128
+  let firstLocation: FileLocation | undefined
+  for (const { path, oldText, newText } of diffs) {
+    let head = 0
+    let tail = 0
+    let line: number | undefined
+    if (!incomplete && oldText !== null) {
+      const limit = Math.min(oldText.length, newText.length)
+      while (head < limit && oldText.charCodeAt(head) === newText.charCodeAt(head)) head++
+      while (tail < limit - head && oldText.charCodeAt(oldText.length - tail - 1) === newText.charCodeAt(newText.length - tail - 1)) tail++
+      if (head !== oldText.length || head !== newText.length) {
+        line = 1
+        for (let at = newText.indexOf('\n'); at >= 0 && at < head; at = newText.indexOf('\n', at + 1)) line++
+      }
+    }
+    // For ingress-clipped strings only the retained text is known. Never infer an offset.
+    const pathLabel = path.length <= 512 ? path : '…' + path.slice(-120)
+    if (!parts.length && path === pathLabel && !incomplete) firstLocation = { path, ...(line ? { line } : {}) }
+    const part = formatDiffExcerpt({ path: pathLabel, oldText, newText }, head, tail, line)
+    budget -= Buffer.byteLength(JSON.stringify(part)) + 4
+    if (budget < 0) break
+    parts.push(part)
   }
-  return out.length > 0 ? out : undefined
+  if (overflow || parts.length < diffs.length) parts.push('… additional diffs omitted')
+  const heading = incomplete ? 'Incomplete ACP diff · retained excerpts only' : 'ACP diff excerpt · surrounding text omitted'
+  return { diffPreview: [heading, ...parts].join('\n'), ...(firstLocation ? { locations: [firstLocation] } : {}) }
 }
 
 function parseMetaDiffs(raw: unknown): FileDiff[] | undefined {
@@ -282,9 +341,10 @@ function parseMetaDiffs(raw: unknown): FileDiff[] | undefined {
 }
 
 /** Run once on sanitized start-frame input, before storing mirror locations. */
-export function createPreEditLocator(workspaceRoot?: string): (tc: AcpToolCallUpdate) => NormalizedLocation[] | undefined {
+export function createPreEditLocator(workspaceRoot?: string, includeEditsArray = true): (tc: AcpToolCallUpdate) => NormalizedLocation[] | undefined {
   const workspace = bindWorkspace(workspaceRoot)
-  return tc => captureLocations(tc, workspace)
+  return tc => !includeEditsArray && Array.isArray(asRecord(tc.rawInput ?? tc.args)?.Edits)
+    ? undefined : captureLocations(tc, workspace)
 }
 
 export function capturePreEditLocations(tc: AcpToolCallUpdate, workspaceRoot?: string): NormalizedLocation[] | undefined {
@@ -293,24 +353,20 @@ export function capturePreEditLocations(tc: AcpToolCallUpdate, workspaceRoot?: s
 
 function captureLocations(tc: AcpToolCallUpdate, workspace?: WorkspaceIdentity): NormalizedLocation[] | undefined {
   if (tc.sessionUpdate !== 'tool_call' || tc.status === 'completed' || tc.status === 'failed' ||
-      !(tc.kind === 'edit' || EDIT_TOOL_NAMES.has(normalizeMirrorToolName(tc.name)))) return
+      !isMirrorEdit(tc.name, tc.kind)) return
   const input = asRecord(tc.rawInput ?? tc.args)
-  if (!input) return
-  const diffs = extractFileDiffs(tc.name, input, tc.locations)
-  if (!diffs.some(d => d.oldText)) return
-  const chunks = input.ReplacementChunks ?? input.replacement_chunks ?? input.chunks
-  // Reject partial/malformed chunk lists rather than aligning hints by the wrong index.
-  if (Array.isArray(chunks) && chunks.length !== diffs.length) return
-  const text = readPreEditSnapshot(diffs[0]!.path, workspace)
-  return diffs.map((diff, i) => {
-    const hints = Array.isArray(chunks) ? asRecord(chunks[i]) : input
-    const start = firstNumber(hints, ['StartLine', 'start_line'])
-    const end = firstNumber(hints, ['EndLine', 'end_line'])
-    const exact = diff.oldText && text !== undefined ? uniqueSnippetLine(text, diff.oldText, start ?? 1, end ?? Infinity) : undefined
-    const hint = tc.locations?.[i]?.path === diff.path ? tc.locations[i]?.line : undefined
+  const filePath = extractFilePath(input, tc.locations)
+  if (!filePath) return
+  const segments = editSegments(input, tc.name)
+  if (!segments.some(d => d.oldText)) return
+  const text = readPreEditSnapshot(filePath, workspace)
+  const locations = segments.map(({ oldText, start, end, index }) => {
+    const exact = oldText && text !== undefined ? uniqueSnippetLine(text, oldText, start ?? 1, end ?? Infinity) : undefined
+    const hint = tc.locations?.[index]?.path === filePath ? tc.locations[index]?.line : undefined
     const line = exact ?? hint ?? start
-    return { path: diff.path, ...(line && Number.isSafeInteger(line) && line >= 1 ? { line } : {}) }
+    return { path: filePath, ...(line && Number.isSafeInteger(line) && line >= 1 ? { line } : {}) }
   })
+  return locations.some(loc => loc.line) ? locations : undefined
 }
 
 function buildTerminalCallView(args: MirrorToolInput): TerminalCallView | null {
@@ -331,21 +387,18 @@ function buildTerminalCallView(args: MirrorToolInput): TerminalCallView | null {
   }
 }
 
-function buildDiffCallView(args: MirrorToolInput, overrideDiffs?: readonly FileDiff[]): DiffCallView | null {
+function buildDiffCallView(args: MirrorToolInput): DiffCallView | null {
   const name = normalizeMirrorToolName(args.tool)
   const input = asRecord(args.input)
-  const isEdit = EDIT_TOOL_NAMES.has(name) || args.kind === 'edit' || Boolean(overrideDiffs?.length)
-  if (!isEdit) return null
-
-  const diffs = overrideDiffs?.length ? [...overrideDiffs] : extractFileDiffs(args.tool, input, args.locations)
-  if (diffs.length === 0) return null
-
-  const firstPath = diffs[0]!.path
-  const chunks = input?.ReplacementChunks ?? input?.replacement_chunks ?? input?.chunks
-  const locations: FileLocation[] = diffs.map((diff, i) => {
-    const hint = Array.isArray(chunks) ? asRecord(chunks[i]) : input
-    const line = (args.locations?.[i]?.path === diff.path ? args.locations[i]?.line : undefined) ?? firstNumber(hint, ['StartLine', 'start_line'])
-    return { path: diff.path, ...(line && Number.isSafeInteger(line) && line >= 1 ? { line } : {}) }
+  const firstPath = extractFilePath(input, args.locations)
+  if (!firstPath || !isMirrorEdit(name, args.kind)) return null
+  const segments = editSegments(input, args.tool)
+  if (!segments.length) return null
+  const diffs = segments.map(({ oldText, newText }) => ({ path: firstPath, oldText, newText }))
+  const locations = segments.map(({ start, index }, i) => {
+    const loc = args.locations?.[args.locations.length === segments.length ? i : index]
+    const line = (loc?.path === firstPath ? loc.line : undefined) ?? start
+    return { path: firstPath, ...(line && Number.isSafeInteger(line) && line >= 1 ? { line } : {}) }
   })
   const locatedLine = locations[0]?.line
   const verb = name.includes('write') ? 'Write' : 'Edit'
@@ -368,6 +421,9 @@ function buildGenericCallView(args: MirrorToolInput): GenericCallView {
   const url = firstString(input, ['Url', 'url'])
 
   let title = args.title
+  if (isMirrorEdit(args.tool, args.kind) && input?.bodyOmitted === true) {
+    title = proposedEditLabel(filePath ?? firstString(input, ['pathLabel']), line, input.editCount, false)
+  }
   if (!title) {
     if (kind === 'edit' && filePath) {
       title = line ? `Edit ${filePath}:${line}` : `Edit ${filePath}`
@@ -505,7 +561,7 @@ function extractResultText(content: readonly ContentBlock[]): string {
 
 function parseResultMeta(meta: unknown): MirrorResultMeta | null {
   const rec = asRecord(meta)
-  if (!rec || typeof rec.output !== 'string') return null
+  if (!rec) return null
   const locations = normalizeLocations(rec.locations)
   const diffs = parseMetaDiffs(rec.diffs)
   const webSources = parseWebSourcesArray(rec.webSources)
@@ -514,7 +570,7 @@ function parseResultMeta(meta: unknown): MirrorResultMeta | null {
       ? rec.httpStatus
       : undefined
   return {
-    output: rec.output,
+    ...(typeof rec.output === 'string' ? { output: rec.output } : {}),
     isError: Boolean(rec.isError),
     ...(typeof rec.exitCode === 'number' ? { exitCode: rec.exitCode } : {}),
     ...(typeof rec.signal === 'string' ? { signal: rec.signal } : {}),
@@ -524,6 +580,9 @@ function parseResultMeta(meta: unknown): MirrorResultMeta | null {
     ...(rec.input !== undefined ? { input: rec.input } : {}),
     ...(locations ? { locations } : {}),
     ...(diffs ? { diffs } : {}),
+    ...(typeof rec.diffSource === 'string' ? { diffSource: rec.diffSource } : {}),
+    ...(typeof rec.diffPreview === 'string' ? { diffPreview: rec.diffPreview } : {}),
+    ...(typeof rec.proposedPreview === 'string' ? { proposedPreview: rec.proposedPreview } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(webSources ? { webSources } : {}),
   }
@@ -539,13 +598,14 @@ export function presentMirrorResult(args: MirrorToolInput, result: ToolResult): 
   const meta = parseResultMeta(result.meta)
   const outputText = meta?.output ?? extractResultText(result.content)
   const isError = Boolean(result.isError || meta?.isError)
+  const edit = isMirrorEdit(meta?.tool ?? args.tool, meta?.kind ?? args.kind)
   const effectiveArgs: MirrorToolInput = {
     ...args,
-    ...(meta?.tool && (!args.tool || args.tool === 'tool') ? { tool: meta.tool } : {}),
-    ...(meta?.title && !args.title ? { title: meta.title } : {}),
-    ...(meta?.kind && !args.kind ? { kind: meta.kind } : {}),
-    ...(meta?.input !== undefined && !hasEffectiveInput(args.input) ? { input: meta.input } : {}),
-    ...(meta?.locations?.length && !args.locations?.length ? { locations: meta.locations } : {}),
+    ...(meta?.tool && (edit || !args.tool || args.tool === 'tool') ? { tool: meta.tool } : {}),
+    ...(meta?.title && (edit || !args.title) ? { title: meta.title } : {}),
+    ...(meta?.kind && (edit || !args.kind) ? { kind: meta.kind } : {}),
+    ...(meta?.input !== undefined && (edit || !hasEffectiveInput(args.input)) ? { input: meta.input } : {}),
+    ...(meta?.locations?.length && (edit || !args.locations?.length) ? { locations: meta.locations } : {}),
   }
 
   const terminalCall = buildTerminalCallView(effectiveArgs)
@@ -563,14 +623,35 @@ export function presentMirrorResult(args: MirrorToolInput, result: ToolResult): 
     return view
   }
 
-  const diffCall = buildDiffCallView(effectiveArgs, meta?.diffs)
-  if (diffCall) {
-    const view: DiffResultView = {
-      card: 'diff',
-      title: diffCall.title,
-      diffs: diffCall.diffs,
+  if (edit || meta?.diffs?.length || meta?.diffPreview) {
+    const input = asRecord(effectiveArgs.input)
+    const path = meta?.diffs?.[0]?.path ?? (meta?.diffPreview ? meta.locations?.[0]?.path : undefined) ??
+      extractFilePath(asRecord(meta?.input), meta?.locations) ?? extractFilePath(input, effectiveArgs.locations)
+    const line = effectiveArgs.locations?.find(loc => loc.path === path)?.line ??
+      (path === extractFilePath(input) ? editLineRange(input).start : undefined)
+    const target = path && line ? `${path}:${line}` : path
+    const title = target ? `Edit ${target}` : 'Edit'
+    if (isError || unknownEditReceipt(outputText) || asRecord(result.meta)?.stopped === true) {
+      return { card: 'generic', title, ...(outputText ? { content: [{ type: 'text', text: outputText }] } : {}) }
     }
-    return view
+    if (meta?.diffPreview && meta.diffSource === 'acp') {
+      return { card: 'generic', title: `${title} · ACP diff excerpt`, content: [
+        { type: 'text', text: meta.diffPreview }, ...result.content,
+      ] }
+    }
+    if (meta?.diffs?.length) {
+      if (meta.diffSource === 'acp') return { card: 'diff', title, diffs: meta.diffs }
+      return { card: 'generic', title: `${title} · recorded preview (unverified)`,
+        content: [{ type: 'text', text: recordedDiffPreview(meta.diffs)! }, ...result.content] }
+    }
+    const count = input?.bodyOmitted ? input.editCount : editSegmentCount(input, effectiveArgs.tool)
+    const original = asRecord(args.input)
+    const preview = meta?.proposedPreview ?? inputEditPreview(effectiveArgs.tool, input, effectiveArgs.locations, effectiveArgs.kind) ??
+      (original !== input && path === extractFilePath(original, args.locations)
+        ? inputEditPreview(effectiveArgs.tool, original, args.locations, effectiveArgs.kind) : undefined)
+    const proposedTitle = proposedEditLabel(path ?? firstString(input, ['pathLabel']), line, count, false)
+    return { card: 'generic', title: proposedTitle,
+      ...(preview ? { content: [{ type: 'text', text: preview }, ...result.content] } : {}) }
   }
 
   if (!isError) {
@@ -710,6 +791,9 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
           input: { type: 'json' },
           locations: LOCATION_ARRAY_SCHEMA,
           diffs: DIFF_ARRAY_SCHEMA,
+          diffSource: { type: 'string' },
+          diffPreview: { type: 'string' },
+          proposedPreview: { type: 'string' },
           httpStatus: { type: 'integer' },
           webSources: WEB_SOURCES_SCHEMA,
         },
@@ -719,7 +803,6 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
       },
       presentationMeta(_args, value) {
         const cappedOutput = fitText(value.output, MAX_META_OUTPUT_BYTES)
-        const boundedDiffs = value.diffs ? boundDiffsForMeta(value.diffs) : undefined
         return {
           output: cappedOutput,
           isError: value.isError,
@@ -730,7 +813,10 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
           ...(value.kind !== undefined ? { kind: value.kind } : {}),
           ...(value.input !== undefined ? { input: value.input } : {}),
           ...(value.locations !== undefined ? { locations: value.locations } : {}),
-          ...(boundedDiffs ? { diffs: boundedDiffs } : {}),
+          ...(value.diffs ? { diffs: value.diffs } : {}),
+          ...(value.diffSource ? { diffSource: value.diffSource } : {}),
+          ...(value.diffPreview ? { diffPreview: value.diffPreview } : {}),
+          ...(value.proposedPreview ? { proposedPreview: value.proposedPreview } : {}),
           ...(value.httpStatus !== undefined ? { httpStatus: value.httpStatus } : {}),
           ...(value.webSources !== undefined ? { webSources: value.webSources } : {}),
         }
@@ -751,23 +837,22 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
       const completion = await rec.waitForToolCompletion(key, exec.signal)
       const merged = completion.tool
 
-      if (completion.aborted && !merged?.settled) {
-        const compactInput = merged ? compactDisplayInput(merged.rawInput ?? merged.args) : undefined
-        const locations = merged ? normalizeLocations(merged.locations) : undefined
-        return {
-          output: `Aborted waiting for tool completion. ${unknownResult}`,
-          isError: true,
-          ...(merged?.name ? { tool: merged.name } : {}),
-          ...(merged?.title ? { title: merged.title } : {}),
-          ...(merged?.kind ? { kind: merged.kind } : {}),
-          ...(compactInput !== undefined ? { input: compactInput } : {}),
-          ...(locations ? { locations } : {}),
-        }
+      const summary = merged && largeEditPresentation(merged)
+      const input = summary?.input ?? (merged && compactDisplayInput(merged.rawInput ?? merged.args))
+      const locations = summary ? summary.locations : normalizeLocations(merged?.locations)
+      const display = {
+        ...(merged?.name ? { tool: merged.name } : {}),
+        ...(merged?.title && !summary ? { title: merged.title } : {}),
+        ...(merged?.kind ? { kind: merged.kind } : {}),
+        ...(input !== undefined ? { input } : {}),
+        ...(locations ? { locations } : {}),
       }
-
+      if (completion.aborted && !merged?.settled) return {
+        output: `Aborted waiting for tool completion. ${unknownResult}`, isError: true, ...display,
+      }
       if (!merged?.settled) return {
         output: completion.runError ? `${unknownResult}\n${completion.runError}` : unknownResult,
-        isError: true,
+        isError: true, ...display,
       }
 
       const kind = classifyToolKind(merged.name ?? args.tool, merged.kind ?? args.kind)
@@ -777,16 +862,18 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
       const isError =
         merged.status === 'failed' ||
         (exitCode !== undefined && exitCode !== 0)
-      const compactInput = compactDisplayInput(merged.rawInput ?? merged.args)
-      const locations = normalizeLocations(merged.locations)
-      const acpDiffs = extractAcpContentDiffs(merged.content)
-      const rawDiffs =
-        acpDiffs.length > 0
-          ? acpDiffs
-          : kind === 'edit'
-            ? extractFileDiffs(merged.name ?? args.tool, asRecord(merged.rawInput ?? merged.args), locations)
-            : []
-      const diffs = rawDiffs.length > 0 ? boundDiffsForMeta(rawDiffs) : undefined
+      const frame = !isError ? merged.diffFrame : undefined
+      const change = frame?.final ? projectAcpDiffs(frame) : {}
+      const confirmed = Boolean(change.diffs || change.diffPreview)
+      let proposedPreview: string | undefined
+      if (!isError && !confirmed) {
+        const earlier = frame && recordedDiffPreview(extractAcpContentDiffs(frame.entries))
+        if (earlier) proposedPreview = 'Earlier ACP diff · unconfirmed excerpt\n' + earlier
+        else {
+          const plan = inputEditPreview(merged.name ?? args.tool, asRecord(merged.rawInput ?? merged.args), locations, kind)
+          if (plan) proposedPreview = 'Proposed edit · input excerpt, unverified\n' + plan
+        }
+      }
       const httpStatus = kind === 'fetch' ? extractHttpStatus(merged, output) : undefined
       const webSources = kind === 'fetch' ? extractWebSources(merged, output) : undefined
 
@@ -795,12 +882,10 @@ export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
         isError,
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(signal !== undefined ? { signal } : {}),
-        ...(merged.name ? { tool: merged.name } : {}),
-        ...(merged.title ? { title: merged.title } : {}),
-        ...(merged.kind ? { kind: merged.kind } : {}),
-        ...(compactInput !== undefined ? { input: compactInput } : {}),
-        ...(locations ? { locations } : {}),
-        ...(diffs ? { diffs } : {}),
+        ...display,
+        ...change,
+        ...(confirmed ? { diffSource: 'acp' } : {}),
+        ...(proposedPreview ? { proposedPreview } : {}),
         ...(httpStatus !== undefined ? { httpStatus } : {}),
         ...(webSources ? { webSources } : {}),
       }

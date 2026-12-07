@@ -29,7 +29,7 @@ async function collectChunks(iterable: AsyncIterable<StreamChunk>): Promise<Stre
   return chunks
 }
 
-function createDelegationHarness(readImage?: ReadPromptImage) {
+function createDelegationHarness(readImage?: ReadPromptImage, withWriteTool = false) {
   const cfg = resolveConfig({
     enabled: true,
     mcpBridge: true,
@@ -38,6 +38,8 @@ function createDelegationHarness(readImage?: ReadPromptImage) {
   const runs = new AcpRunStore()
   const bridges = new Map<string, ReverseMcpBridge>()
   const dshTools = [
+    ...(withWriteTool ? [{ name: 'ops_write_file', description: 'Fixture write', parameters: { type: 'object',
+      properties: { Path: { type: 'string' }, Content: { type: 'string' } } } }] : []),
     ...(readImage ? [{ name: 'read_image', description: 'Read fixture image', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } }] : []),
     {
       name: 'ops_glob',
@@ -145,6 +147,19 @@ for (const mode of ['native', 'PTC']) test(`${mode} final read_image receipt del
   assert.equal(wire.content.length, 4); assert.match(wire.content[3].text, /agent-message.*inbox/)
   assert.equal(done.find(c => c.type === 'finish')?.reason.kind, 'stop')
   assert.equal(reads, 1); assert.equal(resolve.mock.callCount(), 1)
+})
+
+test('standard delegated write emits the full edit body and delivers the host receipt', async t => {
+  const h = createDelegationHarness(undefined, true)
+  t.after(() => h.dispose())
+  const history: unknown[] = [fixtureUser('DELEGATE_MCP_LARGE_WRITE')]
+  const stream = () => collectChunks(h.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId: 'delegate-write',
+    tools: h.dshTools, messages: history } as unknown as GenerateOptions))
+  const calls = (await stream()).flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+  assert.deepEqual(calls.map(c => c.name), ['ops_write_file'])
+  assert.deepEqual(JSON.parse(calls[0]!.arguments), { Path: 'notes', Content: '备'.repeat(2400) })
+  history.push({ role: 'assistant', content: calls }, { role: 'tool', toolCallId: calls[0]!.id, content: [{ type: 'text', text: 'write receipt' }] })
+  assert.equal((await stream()).flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''), 'write receipt')
 })
 
 test('a stalled image read neither blocks a sibling receipt nor publishes after cancellation', { timeout: 10_000 }, async t => {

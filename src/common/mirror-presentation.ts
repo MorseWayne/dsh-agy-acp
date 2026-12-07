@@ -263,95 +263,128 @@ export function extractAcpContentDiffs(content?: readonly MirrorAcpContentEntryL
   return diffs
 }
 
+export function isMirrorEdit(tool?: string, kind?: string): boolean {
+  return kind === 'edit' || EDIT_TOOL_NAMES.has(normalizeMirrorToolName(tool))
+}
+
+export function editChunks(input: Record<string, unknown> | null): unknown[] | undefined {
+  const chunks = input?.Edits ?? input?.ReplacementChunks ?? input?.replacement_chunks ?? input?.chunks
+  return Array.isArray(chunks) ? chunks : undefined
+}
+
+function stringField(input: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) if (typeof input[key] === 'string') return input[key]
+  return undefined
+}
+
+const TARGET_KEYS = ['Target', 'TargetContent', 'target_content', 'oldText', 'old_string']
+const REPLACEMENT_KEYS = ['Replacement', 'ReplacementContent', 'replacement_content', 'newText', 'new_string']
+const WRITE_KEYS = ['Content', 'CodeContent', 'code_content', 'content']
+
+export function editLineRange(input: Record<string, unknown> | null): { start?: number; end?: number } {
+  const start = input?.StartLine ?? input?.start_line
+  const end = input?.EndLine ?? input?.end_line
+  if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 1) return {}
+  if (end === undefined) return { start }
+  return typeof end === 'number' && Number.isSafeInteger(end) && end >= start ? { start, end } : {}
+}
+
+function editPair(input: Record<string, unknown> | null, chunk: boolean) {
+  if (!input) return
+  const replacement = stringField(input, REPLACEMENT_KEYS)
+  const target = stringField(input, TARGET_KEYS)
+  // A top-level replacement may be a whole-file overwrite. A chunk needs both sides.
+  if (replacement !== undefined && (!chunk || target !== undefined)) {
+    return { oldText: target ?? null, newText: replacement }
+  }
+  if (!chunk) {
+    const content = stringField(input, WRITE_KEYS)
+    if (content !== undefined) return { oldText: null, newText: content }
+  }
+}
+
+/** Keep the source index with each valid pair so malformed siblings cannot shift line hints. */
+export function editSegments(input: Record<string, unknown> | null, tool?: string) {
+  const chunks = editChunks(input)
+  const records = chunks ? chunks.slice(0, 32) : [input]
+  return records.flatMap((value, index) => {
+    const rec = asRecord(value)
+    const pair = editPair(rec, Boolean(chunks)) ??
+      (!chunks && WRITE_TOOL_NAMES.has(normalizeMirrorToolName(tool)) && (rec?.EmptyFile === true || rec?.empty_file === true)
+        ? { oldText: null, newText: '' } : undefined)
+    return pair ? [{ ...pair, index, ...editLineRange(rec) }] : []
+  })
+}
+
+/** Count only validated pairs. Never scan an unbounded raw ACP list to produce a label. */
+export function editSegmentCount(input: Record<string, unknown> | null, tool?: string): number | undefined {
+  const chunks = editChunks(input)
+  if (!chunks) return editSegments(input, tool).length || undefined
+  if (chunks.length > 512) return undefined
+  const valid = chunks.reduce<number>((count, item) => count + (editPair(asRecord(item), true) ? 1 : 0), 0)
+  return valid || (chunks.length === 0 ? 0 : undefined)
+}
+
 export function extractInputFileDiffs(
   tool: string | undefined,
   input: Record<string, unknown> | null,
   locations?: readonly MirrorLocation[],
+  kind?: string,
 ): MirrorFileDiff[] {
-  if (!input) return []
-  const filePath = extractMirrorFilePath(input, locations)
-  if (!filePath) return []
+  const path = extractMirrorFilePath(input, locations)
+  if (!path || !isMirrorEdit(tool, kind)) return []
+  return editSegments(input, tool).map(({ oldText, newText }) => ({ path, oldText, newText }))
+}
 
-  const chunks = input.ReplacementChunks ?? input.replacement_chunks ?? input.chunks
-  if (Array.isArray(chunks) && chunks.length > 0) {
-    const diffs: MirrorFileDiff[] = []
-    for (const chunk of chunks.slice(0, 32)) {
-      const rec = asRecord(chunk)
-      if (!rec) continue
-      const oldText =
-        typeof rec.TargetContent === 'string'
-          ? rec.TargetContent
-          : typeof rec.target_content === 'string'
-            ? rec.target_content
-            : typeof rec.oldText === 'string'
-              ? rec.oldText
-              : typeof rec.old_string === 'string'
-                ? rec.old_string
-                : null
-      const newText =
-        typeof rec.ReplacementContent === 'string'
-          ? rec.ReplacementContent
-          : typeof rec.replacement_content === 'string'
-            ? rec.replacement_content
-            : typeof rec.newText === 'string'
-              ? rec.newText
-              : typeof rec.new_string === 'string'
-                ? rec.new_string
-                : undefined
-      if (newText !== undefined) {
-        diffs.push({ path: filePath, oldText, newText })
-      }
-    }
-    if (diffs.length > 0) return diffs
+export function proposedEditLabel(path: string | undefined, line: number | undefined, count: unknown, zh: boolean): string {
+  const target = path && line ? `${path}:${line}` : path
+  const segments = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+    ? (zh ? `${count} 段` : `${count} edit${count === 1 ? '' : 's'}`) : undefined
+  return [zh ? '拟改' : 'Proposed edit', target, segments].filter(Boolean).join(' · ')
+}
+
+function excerpt(text: string, start: number, end: number): string {
+  const left = start === 0 ? 0 : Math.max(start - 100, text.lastIndexOf('\n', start - 1) + 1)
+  const newline = text.indexOf('\n', end)
+  const right = Math.min(text.length, end + 100, newline < 0 ? text.length : newline)
+  const span = text.slice(left, right)
+  const sample = span.length <= 480 ? span : span.slice(0, 240) + ' … ' + span.slice(-240)
+  return (left > 0 ? '… ' : '') + sample.toWellFormed() + (right < text.length ? ' …' : '')
+}
+
+export function formatDiffExcerpt({ path, oldText, newText }: MirrorFileDiff, head = 0, tail = 0, line?: number): string {
+  const parts = [path + (line ? `:${line}` : '')]
+  if (oldText !== null) parts.push('Before | ' + excerpt(oldText, head, oldText.length - tail))
+  parts.push('After  | ' + excerpt(newText, head, newText.length - tail))
+  return parts.join('\n')
+}
+
+/** Excerpts from inputs and legacy metadata have no independent completion/offset evidence. */
+export function recordedDiffPreview(diffs: readonly MirrorFileDiff[], more = false): string | undefined {
+  const parts: string[] = []
+  let remaining = 2048
+  for (const diff of diffs.slice(0, 8)) {
+    const path = diff.path.length <= 240 ? diff.path : '…' + diff.path.slice(-120)
+    const part = formatDiffExcerpt({ ...diff, path })
+    if (remaining < 100) break
+    parts.push(part.length <= remaining ? part : part.slice(0, remaining).toWellFormed() + ' …')
+    remaining -= part.length + 1
   }
+  if (parts.length < diffs.length || more) parts.push('… additional edits omitted')
+  return parts.length ? parts.join('\n') : undefined
+}
 
-  const target =
-    typeof input.Target === 'string'
-      ? input.Target
-      : typeof input.TargetContent === 'string'
-        ? input.TargetContent
-        : typeof input.target_content === 'string'
-          ? input.target_content
-          : typeof input.old_string === 'string'
-            ? input.old_string
-            : typeof input.oldText === 'string'
-              ? input.oldText
-              : undefined
-  const replacement =
-    typeof input.Replacement === 'string'
-      ? input.Replacement
-      : typeof input.ReplacementContent === 'string'
-        ? input.ReplacementContent
-        : typeof input.replacement_content === 'string'
-          ? input.replacement_content
-          : typeof input.new_string === 'string'
-            ? input.new_string
-            : typeof input.newText === 'string'
-              ? input.newText
-              : undefined
-  if (replacement !== undefined) {
-    return [{ path: filePath, oldText: target ?? null, newText: replacement }]
-  }
+export function inputEditPreview(tool: string | undefined, input: Record<string, unknown> | null,
+  locations: readonly MirrorLocation[] | undefined, kind?: string): string | undefined {
+  if (!isMirrorEdit(tool, kind) || input?.bodyOmitted === true) return
+  const path = extractMirrorFilePath(input, locations) ?? ''
+  const diffs = editSegments(input, tool).map(({ oldText, newText }) => ({ path, oldText, newText }))
+  return recordedDiffPreview(diffs, (editChunks(input)?.length ?? 0) > 32)
+}
 
-  const content =
-    typeof input.Content === 'string'
-      ? input.Content
-      : typeof input.CodeContent === 'string'
-        ? input.CodeContent
-        : typeof input.code_content === 'string'
-          ? input.code_content
-          : typeof input.content === 'string'
-            ? input.content
-            : undefined
-  if (content !== undefined) {
-    return [{ path: filePath, oldText: null, newText: content }]
-  }
-
-  if (normalizeMirrorToolName(tool).includes('write') && (input.EmptyFile === true || input.empty_file === true)) {
-    return [{ path: filePath, oldText: null, newText: '' }]
-  }
-
-  return []
+export function unknownEditReceipt(output: string): boolean {
+  return output.startsWith('Tool result unknown: no final execution receipt is available.') ||
+    output.startsWith('Aborted waiting for tool completion.')
 }
 
 export function skipLeadingRuntimeTimestamps(lines: readonly string[]): number {

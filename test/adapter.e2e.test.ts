@@ -837,6 +837,47 @@ test('AcpAdapter.stream() emits live pending tool card immediately, merges incre
   }
 })
 
+test('standard native edit mirrors omit large UTF-8 bodies, preserve small calls and leave PTC arguments intact', async t => {
+  const h = createHarness()
+  t.after(() => h.pool.dispose())
+  for (const mode of ['small', 'large', 'PTC']) {
+    const ptc = mode === 'PTC'
+    const sessionId = 'edit-size-' + mode
+    const body = mode === 'small' ? 'new' : '备'.repeat(2400)
+    const input = { Path: 'notes', Edits: [{ Target: 'old', Replacement: body, StartLine: 9 }, { Target: 'delete', Replacement: '' }] }
+    const chunks = await collectChunks(h.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon', sessionId,
+      tools: [{ name: ptc ? WRAPPER_TOOL_NAME : MIRROR_TOOL_NAME, description: '', parameters: { type: 'object' } }],
+      messages: [...(ptc ? [fixturePtcSdk(MIRROR_TOOL_NAME)] : []), fixtureUser('MIRROR_EDIT_SIZE ' + mode.toUpperCase())],
+    } as unknown as GenerateOptions))
+    const calls = chunks.flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+    assert.equal(calls.length, 1)
+    const call = calls[0]!
+    assert.equal(call.name, ptc ? WRAPPER_TOOL_NAME : MIRROR_TOOL_NAME)
+    const payload = JSON.parse(call.arguments)
+    if (ptc) {
+      const args = JSON.parse(payload.code.slice(payload.code.indexOf('](') + 2, -1))
+      assert.deepEqual(args.input, input)
+      assert.deepEqual(args.locations, [{ path: 'notes', line: 9 }])
+      assert.ok(args.title.includes('备'))
+      assert.equal(payload.description, 'Mirror ' + args.title)
+      continue
+    }
+    assert.equal(payload.toolCallId, 'tc_edit_size')
+    assert.equal(payload.tool, 'edit_file')
+    assert.deepEqual(h.runs.get(payload.run)?.getToolCall(payload.step)?.rawInput, input)
+    if (mode === 'small') {
+      assert.deepEqual(payload.input, input)
+      assert.equal(payload.title, 'Edit notes')
+    } else {
+      assert.ok(Buffer.byteLength(call.arguments) < 512)
+      assert.doesNotMatch(call.arguments, /备|delete|Replacement/)
+      assert.deepEqual(payload.input, { bodyOmitted: true, Path: 'notes', StartLine: 9, editCount: 2 })
+    }
+    const value = await h.mirrorTool.execute(payload, { agent: { session: { id: sessionId } } } as ToolRunContext)
+    assert.deepEqual(h.mirrorTool.output.render(payload, value as never), [{ type: 'text', text: 'edit receipt' }])
+  }
+})
+
 test('empty placeholder in_progress tool emits immediately and upgrades via presentationMeta on completion', async () => {
   const { adapter, pool, mirrorTool } = createHarness()
   const mirrorSchema = { name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object', properties: {} } }

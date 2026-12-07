@@ -17,7 +17,7 @@ import {
 } from '../common/mcp-tool-policy.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type { McpToolResult } from '../common/mcp-result.ts'
-import { MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME } from '../common/types.ts'
+import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../common/types.ts'
 import {
   compactToolsForAgyBudget,
   DEFAULT_MAX_EAGER_SCHEMA_BYTES,
@@ -211,6 +211,7 @@ export class ReverseMcpBridge {
   private readonly activeCallControllers = new Set<AbortController>()
   private url: string | null = null
   private activeTransport: 'http' | 'stdio' = 'stdio'
+  private publishedHistoryMode?: 'eager' | 'lazy'
   private inFlightCalls = 0
   private totalCalls = 0
   private failedCalls = 0
@@ -245,6 +246,13 @@ export class ReverseMcpBridge {
 
   get endpointUrl(): string | null {
     return this.url
+  }
+
+  /** A configured bridge alone is not evidence that this peer received a callable recovery entry. */
+  get offersReadHistory(): boolean {
+    const policy = this.readPolicy()
+    const mode = policy ? resolveToolExposure(READ_HISTORY_TOOL_NAME, policy).mode : 'eager'
+    return this.isRunning && this.publishedHistoryMode === mode
   }
 
   getStats(): McpBridgeStats {
@@ -322,6 +330,7 @@ export class ReverseMcpBridge {
   }
 
   async dispose(): Promise<void> {
+    this.publishedHistoryMode = undefined
     for (const ac of this.activeCallControllers) {
       ac.abort(new Error('Reverse MCP bridge disposed'))
     }
@@ -436,6 +445,10 @@ export class ReverseMcpBridge {
       const { eager, lazy } = await this.partitionHostTools()
       const exposed = lazy.length > 0 ? [...eager, ...META_GATEWAY_TOOLS] : eager
       const budgeted = compactToolsForAgyBudget(exposed, this.maxEstimatedSchemaBytes)
+      this.publishedHistoryMode = budgeted.finalEstimatedBytes > this.maxEstimatedSchemaBytes ? undefined
+        : budgeted.tools.some(t => t.name === READ_HISTORY_TOOL_NAME) ? 'eager'
+        : lazy.some(t => t.name === READ_HISTORY_TOOL_NAME) && budgeted.tools.some(t => t.name === DSH_CALL_TOOL_NAME) ? 'lazy'
+        : undefined
       if (budgeted.compacted) {
         this.opts.log?.(
           `[warn] compacted reverse MCP schemas for ${budgeted.tools.length} tools (${budgeted.originalEstimatedBytes} -> ${budgeted.finalEstimatedBytes} est. bytes); consider moving low-frequency groups to lazy`,

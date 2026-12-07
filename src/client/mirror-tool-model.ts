@@ -8,6 +8,14 @@ import {
   CONTENT_SEARCH_TOOL_NAMES,
   DELETE_TOOL_NAMES,
   EDIT_TOOL_NAMES,
+  editLineRange,
+  editSegmentCount,
+  editSegments,
+  isMirrorEdit,
+  inputEditPreview,
+  unknownEditReceipt,
+  proposedEditLabel,
+  recordedDiffPreview,
   extractCommandDescription,
   extractCommandFromInput,
   extractCwdFromInput,
@@ -161,6 +169,9 @@ interface ParsedMirrorMeta {
   input?: unknown
   locations?: MirrorLocation[]
   diffs?: MirrorFileDiff[]
+  diffSource?: string
+  diffPreview?: string
+  proposedPreview?: string
   httpStatus?: number
   webSources?: MirrorWebSource[]
   stopped?: boolean
@@ -201,7 +212,7 @@ function normalizeLocations(raw: unknown): MirrorLocation[] | undefined {
   for (const item of raw) {
     const rec = asRecord(item)
     if (!rec || typeof rec.path !== 'string' || !rec.path.trim()) continue
-    const line = typeof rec.line === 'number' && Number.isFinite(rec.line) && rec.line >= 1 ? Math.floor(rec.line) : undefined
+    const line = typeof rec.line === 'number' && Number.isSafeInteger(rec.line) && rec.line >= 1 ? rec.line : undefined
     out.push({ path: rec.path, ...(line !== undefined ? { line } : {}) })
   }
   return out.length > 0 ? out : undefined
@@ -260,6 +271,9 @@ function parseMirrorMeta(meta: unknown): ParsedMirrorMeta | null {
     ...(rec.input !== undefined ? { input: rec.input } : {}),
     ...(locations ? { locations } : {}),
     ...(diffs ? { diffs } : {}),
+    ...(typeof rec.diffSource === 'string' ? { diffSource: rec.diffSource } : {}),
+    ...(typeof rec.diffPreview === 'string' ? { diffPreview: rec.diffPreview } : {}),
+    ...(typeof rec.proposedPreview === 'string' ? { proposedPreview: rec.proposedPreview } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(webSources ? { webSources } : {}),
     ...(rec.stopped === true ? { stopped: true } : {}),
@@ -452,16 +466,15 @@ export function deriveAgyMirrorRowModel(
   const payload = parseMirrorPayload(argsRaw)
   const meta = isResult ? parseMirrorMeta(block.meta) : null
 
-  let tool = !isPlaceholderToolName(payload?.tool)
-    ? payload?.tool
-    : !isPlaceholderToolName(meta?.tool)
-      ? meta?.tool
-      : payload?.tool ?? meta?.tool
-  const rawTitle = payload?.title ?? meta?.title
-  const rawKind = payload?.kind ?? meta?.kind
-  const rawInput = hasEffectiveInput(payload?.input) ? payload?.input : meta?.input
+  const finalEdit = isMirrorEdit(meta?.tool ?? payload?.tool, meta?.kind ?? payload?.kind)
+  const primary = finalEdit ? meta : payload
+  const fallback = finalEdit ? payload : meta
+  let tool = !isPlaceholderToolName(primary?.tool) ? primary?.tool : fallback?.tool ?? primary?.tool
+  const rawTitle = primary?.title ?? fallback?.title
+  const rawKind = primary?.kind ?? fallback?.kind
+  const rawInput = hasEffectiveInput(primary?.input) ? primary?.input : fallback?.input
   const inputRec = asRecord(rawInput)
-  const locations = payload?.locations?.length ? payload.locations : meta?.locations
+  const locations = primary?.locations ?? fallback?.locations
 
   let kind = classifyMirrorToolKind(tool, rawKind)
   const titleHints = inferHintsFromTitle(tool, kind, rawTitle)
@@ -481,7 +494,7 @@ export function deriveAgyMirrorRowModel(
 
   const isStopped = isResult && (block.error?.code === 'interrupted' || meta?.stopped === true)
   const hasExitFailure = isResult && ((exitCode !== undefined && exitCode !== 0) || signal !== undefined)
-  const isError = isResult && !isStopped && (Boolean(block.isError) || Boolean(meta?.isError) || hasExitFailure)
+  const isError = isResult && !isStopped && (Boolean(block.isError) || Boolean(meta?.isError) || (finalEdit && (Boolean(block.error) || unknownEditReceipt(rawOutputText))) || hasExitFailure)
   const state: AgyToolRowState = !isResult
     ? 'running'
     : isStopped
@@ -540,37 +553,43 @@ export function deriveAgyMirrorRowModel(
   }
 
   // 2. File Edit / Write (Diff)
-  const metaDiffs = meta?.diffs
-  const inputDiffs = extractInputFileDiffs(tool, inputRec, locations)
-  const resolvedDiffs = metaDiffs?.length ? metaDiffs : inputDiffs
-  const isEdit = EDIT_TOOL_NAMES.has(name) || kind === 'edit' || resolvedDiffs.length > 0
-  if (isEdit) {
-    const isWrite =
-      WRITE_TOOL_NAMES.has(name) ||
-      (resolvedDiffs.length > 0 && resolvedDiffs.every(d => d.oldText === null) && !name.includes('edit') && !name.includes('replace'))
-    const targetPath = filePath ?? resolvedDiffs[0]?.path
-    const displayPath = targetPath ? relativizeDisplayPath(targetPath, cwd, home) : firstLine(rawTitle ?? '')
-    const diff: AgyDiffCardData | undefined =
-      resolvedDiffs.length > 0
-        ? {
-            diffs: resolvedDiffs.map(d => ({
-              ...d,
-              path: relativizeDisplayPath(d.path, cwd, home),
-            })),
-          }
-        : undefined
-    const outputText = cleanGenericOutput(rawOutputText, state)
-    const inputText = diff ? undefined : formatUnwrappedInput(rawInput)
-    const errorSummary = state === 'error' && outputText ? firstLine(outputText) : undefined
-
+  if (isMirrorEdit(tool, kind) || meta?.diffs?.length || meta?.diffPreview) {
+    const success = state === 'ok'
+    const actual = success && meta?.diffSource === 'acp'
+    const diffs = isResult ? (actual ? meta.diffs : undefined) : extractInputFileDiffs(tool, inputRec, locations, kind)
+    const unverified = success && !actual ? meta?.diffs : undefined
+    const targetPath = (success ? meta?.diffs?.[0]?.path : undefined) ??
+      (actual && meta?.diffPreview ? meta.locations?.[0]?.path : undefined) ??
+      extractMirrorFilePath(asRecord(meta?.input), meta?.locations) ?? extractMirrorFilePath(inputRec, locations)
+    const fileLine = locations?.find(loc => loc.path === targetPath)?.line ??
+      (targetPath === extractMirrorFilePath(inputRec) ? editLineRange(inputRec).start ?? editSegments(inputRec, tool)[0]?.start : undefined)
+    const displayPath = targetPath ? relativizeDisplayPath(targetPath, cwd, home) : firstString(inputRec, ['pathLabel'])
+    const proposed = (!isResult && inputRec?.bodyOmitted === true) || (success && !actual && !unverified)
+    const count = inputRec?.bodyOmitted ? inputRec.editCount : proposed ? editSegmentCount(inputRec, tool) : undefined
+    const summary = proposed ? proposedEditLabel(displayPath, fileLine, count, zh) : displayPath ?? firstLine(rawTitle ?? '')
+    let preview: string | undefined
+    if (actual) preview = meta.diffPreview
+    else if (unverified) preview = recordedDiffPreview(unverified)
+    else if (success) {
+      const original = asRecord(payload?.input)
+      preview = meta?.proposedPreview ?? inputEditPreview(tool, inputRec, locations, kind) ??
+        (original !== inputRec && targetPath === extractMirrorFilePath(original, payload?.locations)
+          ? inputEditPreview(tool, original, payload?.locations, kind) : undefined)
+    }
+    const outputText = [preview, cleanGenericOutput(rawOutputText, state)].filter(Boolean).join('\n')
+    const diff = diffs?.length ? { diffs: diffs.map(d => ({ ...d, path: relativizeDisplayPath(d.path, cwd, home) })) } : undefined
+    const inputText = !isResult && !diff && !proposed ? formatUnwrappedInput(rawInput) : undefined
+    const isWrite = WRITE_TOOL_NAMES.has(name)
     return {
       category: 'diff',
       state,
       title: isWrite ? (zh ? '写入' : 'Write') : (zh ? '编辑' : 'Edit'),
-      summary: displayPath,
-      ...(errorSummary ? { errorSummary } : {}),
+      summary,
+      ...(actual && preview ? { summarySuffix: zh ? '差异节选' : 'Diff excerpt' } : {}),
+      ...(unverified ? { summarySuffix: zh ? '历史预览，来源未记录' : 'Recorded preview (unverified)' } : {}),
+      ...(state === 'error' && outputText ? { errorSummary: firstLine(outputText) } : {}),
       ...(targetPath ? { filePath: targetPath } : {}),
-      ...(startLine && startLine >= 1 ? { filePathLine: Math.floor(startLine) } : {}),
+      ...(fileLine ? { filePathLine: fileLine } : {}),
       ...(diff ? { diff } : {}),
       ...(inputText ? { inputText } : {}),
       ...(outputText ? { outputText } : {}),

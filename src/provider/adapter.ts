@@ -45,7 +45,7 @@ import { EgressBlockedError } from '../runtime/egress-guard.ts'
 import { formatCatalogProbeError, UnsupportedModelError, type AcpSessionPool, type ManagedAcpSession } from '../runtime/session-pool.ts'
 import { continuationSource, detectContinuation, endsWithAcpReceipt, type ContinuationMessage } from './continuation.ts'
 import { prepareMcpReceipt, receiptImageBudget } from './tool-receipt.ts'
-import { createPreEditLocator, compactDisplayInput } from './mirror-tool.ts'
+import { createPreEditLocator, compactDisplayInput, largeEditPresentation } from './mirror-tool.ts'
 import {
   buildAuxiliaryPromptBlocks,
   buildMidTurnPromptBlock,
@@ -486,7 +486,7 @@ export class AcpAdapter extends LlmAdapter {
         session.acpSessionId,
         this.deps.pool.accountEnvFor(session),
       )
-      const rec = this.deps.runs.create(sessionKey, createPreEditLocator(policy.workspaceRoot))
+      const rec = this.deps.runs.create(sessionKey, createPreEditLocator(policy.workspaceRoot, !mode.isCodeMode))
       this.recordingSessions.set(rec, launch)
       rec.listMcpTools = mode.listMcpTools
       rec.delegatesMcp = mode.canDelegateMcpTools && Boolean(session.hasMcpServers)
@@ -819,18 +819,21 @@ export class AcpAdapter extends LlmAdapter {
       rec.expectToolResult(stepIdx)
       const toolName = isCodeMode ? WRAPPER_TOOL_NAME : MIRROR_TOOL_NAME
       const callId = encodeMirrorCallId(rec.id, stepIdx) as ToolCallId
-      const locations = normalizeLocations(tc.locations)
+      const summary = !isCodeMode ? largeEditPresentation(tc) : undefined
+      const locations = summary ? summary.locations : normalizeLocations(tc.locations)
       const rawInput = tc.rawInput ?? tc.args
       const mirrorPayload: Record<string, unknown> = {
         run: rec.id,
         step: stepIdx,
         toolCallId: tc.toolCallId,
         tool: tc.name ?? 'tool',
-        ...(tc.title ? { title: tc.title } : {}),
+        ...(!summary && tc.title ? { title: tc.title } : {}),
         ...(tc.kind ? { kind: tc.kind } : {}),
         ...(locations ? { locations } : {}),
       }
-      if (rawInput !== undefined) {
+      if (summary) {
+        mirrorPayload.input = summary.input
+      } else if (rawInput !== undefined) {
         const isEditLike =
           tc.kind === 'edit' ||
           /^(?:edit|write|replace|multi_replace|apply_patch)/i.test(tc.name ?? '')

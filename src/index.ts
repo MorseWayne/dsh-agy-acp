@@ -18,6 +18,7 @@ import {
 } from './common/mcp-tool-policy.ts'
 import {
   MIRROR_TOOL_NAME,
+  READ_HISTORY_TOOL_NAME,
   PROVIDER_ID,
   WRAPPER_TOOL_NAME,
   type EnvironmentCheckReport,
@@ -31,6 +32,8 @@ import { scopedToolView } from './common/mcp-step.ts'
 import { ReverseMcpBridge } from './mcp/server.ts'
 import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
 import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
+import { createReadHistoryGate } from './provider/read-history-gate.ts'
+import { defineReadHistoryTool } from './provider/read-history-tool.ts'
 import type { ReadPromptFile, ReadPromptImage } from './provider/prompt-builder.ts'
 import { AcpRunStore } from './provider/run-store.ts'
 import { AccountLoginError, AccountLoginManager } from './runtime/account-login.ts'
@@ -582,7 +585,31 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   ctx.inject(['tools'], (sub) => {
     const tools = sub.get('tools') as DshToolsServiceLike | undefined
     if (!tools) return
-    const disposeTool = cfg.enabled ? tools.register(defineAgyAcpMirrorTool(runs)) : undefined
+    const mirror = defineAgyAcpMirrorTool(runs)
+    const reader = defineReadHistoryTool()
+    const disposeTool = cfg.enabled ? tools.register(mirror) : undefined
+    const disposeReader = cfg.enabled ? tools.register(reader) : undefined
+    const historyGate = createReadHistoryGate({
+      mirror, reader,
+      bridge(agent, model) {
+        const key = agent.session.id
+        const bridge = bridges.get(key)
+        return cfg.enabled && cfg.mcpBridge && bridgeTools === tools && bridge?.offersReadHistory &&
+          pool.hasReadHistoryBinding(key, model) && permissions.agent(key) === agent ? bridge : undefined
+      },
+      toolsStillVisible: agent => tools.get(MIRROR_TOOL_NAME, agent) === mirror && tools.get(READ_HISTORY_TOOL_NAME, agent) === reader,
+      warn: () => log('Skipped read history excerpts: session history or retrieval capability could not be verified.'),
+    })
+    const stopAssembly = sub.on('system-prompt/assemble' as never,
+      ((_presentation: unknown, context: Parameters<typeof historyGate.observe>[0], next: () => Promise<unknown>) => {
+        historyGate.observe(context)
+        return next()
+      }) as never, { global: true })
+    const stopPrune = sub.on('agent/pre-step' as never,
+      (async (step: Parameters<typeof historyGate.before>[0], next: () => Promise<unknown>) => {
+        await historyGate.before(step)
+        return next()
+      }) as never, { global: true, prepend: true })
     const unlisten = sub.on(
       'tools/pre-execute' as never,
       (async (exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> => {
@@ -609,7 +636,10 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       invalidateMcpToolCatalog()
       for (const key of bridges.keys()) releaseBridge(key)
       if (typeof unlistenChange === 'function') unlistenChange()
+      if (typeof stopAssembly === 'function') stopAssembly()
+      if (typeof stopPrune === 'function') stopPrune()
       if (typeof unlisten === 'function') unlisten()
+      if (typeof disposeReader === 'function') disposeReader()
       if (typeof disposeTool === 'function') disposeTool()
     }
   })

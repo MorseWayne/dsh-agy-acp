@@ -6,7 +6,7 @@ import { boundTailText, copyBoundedText, sanitizeToolPayload } from '../acp/payl
 import type { AcpToolCallContentEntry, AcpToolCallUpdate, AcpUsage, SessionUpdatePayload } from '../acp/protocol.ts'
 import { mergeCallUsage, type CallUsage, type CallUsageSource } from '../acp/transcript-usage.ts'
 import { PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
-import { structuredTerminalExitCode } from '../common/mirror-presentation.ts'
+import { asRecord, editChunks, editSegmentCount, structuredTerminalExitCode } from '../common/mirror-presentation.ts'
 import type { McpToolResult } from '../common/mcp-result.ts'
 import { dshReverseMcpToolName, isDshReverseMcpToolCall } from '../runtime/permission-manager.ts'
 
@@ -28,6 +28,10 @@ export interface MergedToolCall {
   content?: AcpToolCallContentEntry[]
   status: 'pending' | 'in_progress' | 'completed' | 'failed'
   settled: boolean
+  /** Counts are taken before bounded ingestion can drop array members. */
+  editChunkCount?: number
+  /** Reference to the last bounded ACP diff frame, even if a later receipt contains only text. */
+  diffFrame?: { entries: AcpToolCallContentEntry[]; final: boolean; incomplete: boolean }
   /** Order of the last material change to the tool outcome (not a duplicate frame). */
   outcomeOrder: number
 }
@@ -75,8 +79,8 @@ export function normalizeLocations(raw: unknown, maxItems = 32): NormalizedLocat
     const rec = item as Record<string, unknown>
     if (typeof rec.path !== 'string' || rec.path.length > 4096 || rec.path.trim() === '') continue
     const loc: NormalizedLocation = { path: copyBoundedText(rec.path) }
-    if (typeof rec.line === 'number' && Number.isFinite(rec.line) && rec.line >= 1) {
-      loc.line = Math.floor(rec.line)
+    if (typeof rec.line === 'number' && Number.isSafeInteger(rec.line) && rec.line >= 1) {
+      loc.line = rec.line
     }
     out.push(loc)
     if (out.length >= maxItems) break
@@ -622,10 +626,30 @@ export class AcpRunRecording {
       if (tc.args !== undefined && typeof tc.args === 'object' && tc.args !== null && !Array.isArray(tc.args)) {
         merged.args = tc.args
       }
+      if (tc.rawInput !== undefined || (merged.rawInput == null && tc.args !== undefined)) {
+        const source = asRecord(tc.rawInput !== undefined ? rawTc.rawInput : rawTc.args)
+        merged.editChunkCount = editChunks(source) ? editSegmentCount(source) : undefined
+      }
       const locs = normalizeLocations(tc.locations)
       if (locs && (!merged.locations || !this.preEditCalls.has(toolCallId))) merged.locations = locs
       if (tc.rawOutput !== undefined) merged.rawOutput = tc.rawOutput
-      if (Array.isArray(tc.content) && tc.content.length > 0) merged.content = tc.content
+      if (tc.content?.length) {
+        merged.content = tc.content
+      }
+      if (tc.content?.some(d => d?.type === 'diff' && typeof d.path === 'string' && d.path.trim() && typeof d.newText === 'string')) {
+        // Inspect only retained entries. Comparing lengths avoids scanning or keeping the raw strings.
+        const raw = rawTc.content!
+        const incomplete = raw.length !== tc.content.length || tc.content.some((d, i) => {
+          if (d?.type !== 'diff') return false
+          const original = raw[i]
+          return original?.type !== 'diff' || !d.path || d.path.length !== original.path?.length ||
+            typeof d.newText !== 'string' || d.newText.length !== original.newText?.length ||
+            d.newText.startsWith('[Earlier output truncated]\n\n') || (typeof d.oldText === 'string' && d.oldText.startsWith('[Earlier output truncated]\n\n')) ||
+            !(d.oldText === null && original.oldText === null ||
+              typeof d.oldText === 'string' && d.oldText.length === original.oldText?.length)
+        })
+        merged.diffFrame = { entries: tc.content, final: tc.status === 'completed', incomplete }
+      }
 
       if (tc.status) {
         if (!merged.settled || tc.status === 'completed' || tc.status === 'failed') {

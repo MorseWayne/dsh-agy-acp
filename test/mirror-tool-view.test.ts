@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { validateJsonSchemaValue, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { deriveAgyMirrorRowModel, relativizeDisplayPath } from '../src/client/mirror-tool-model.ts'
-import { defineAgyAcpMirrorTool, presentMirrorResult } from '../src/provider/mirror-tool.ts'
+import { capturePreEditLocations, defineAgyAcpMirrorTool, largeEditPresentation, presentMirrorCall, presentMirrorResult } from '../src/provider/mirror-tool.ts'
 import { AcpRunStore } from '../src/provider/run-store.ts'
 
 test('mirror-tool extracts ACP content diffs and text exit code into canonical output and presentationMeta', async () => {
@@ -139,6 +139,7 @@ test('deriveAgyMirrorRowModel visualizes terminal, diff, read, search, web, step
       meta: {
         output: '(no output)',
         isError: false,
+        diffSource: 'acp',
         diffs: [{ path: '/home/wayne/repo/src/client/theme.ts', oldText: 'old', newText: 'new' }],
       },
     },
@@ -319,4 +320,121 @@ test('relativizeDisplayPath handles cwd and POSIX home cleanly', () => {
   assert.equal(relativizeDisplayPath('/home/wayne/repo/src/a.ts', '/home/wayne/repo', '/home/wayne'), 'src/a.ts')
   assert.equal(relativizeDisplayPath('/home/wayne/notes.md', '/home/wayne/repo', '/home/wayne'), '~/notes.md')
   assert.equal(relativizeDisplayPath('/etc/hosts', '/home/wayne/repo', '/home/wayne'), '/etc/hosts')
+})
+
+test('edit summaries measure escaped JSON bytes, bound side fields and keep only valid edit pairs and ranges', () => {
+  const rec = new AcpRunStore().create()
+  function project(rawInput: unknown, name = 'edit_file') {
+    const step = rec.pushUpdate({ sessionUpdate: 'tool_call', toolCallId: String(rec.items.length), name, rawInput })
+    return largeEditPresentation(rec.getToolCall(step)!)
+  }
+  const empty = { Path: 'a', Content: '' }
+  const body = 'x'.repeat(4096 - Buffer.byteLength(JSON.stringify(empty)))
+  assert.equal(project({ ...empty, Content: body }, 'write_file'), undefined)
+  assert.equal(project({ ...empty, Content: body + 'x' }, 'write_file')?.input.editCount, 1)
+  for (const key of ['Edits', 'ReplacementChunks']) {
+    const pair = (a: string, b: string) => key === 'Edits' ? { Target: a, Replacement: b } : { TargetContent: a, ReplacementContent: b }
+    const input = { Path: 'a', [key]: [null, { Replacement: 'missing target' },
+      { ...pair('', 'x'), StartLine: 6, EndLine: 3 }, { ...pair('y', ''), StartLine: 12, EndLine: 18 }] }
+    const args = { run: 'r', step: 1, tool: 'edit_file', input }
+    const call = presentMirrorCall(args)
+    assert.equal(call.card, 'diff')
+    if (call.card !== 'diff') throw Error('missing call diff')
+    assert.deepEqual(call.diffs, [{ path: 'a', oldText: '', newText: 'x' }, { path: 'a', oldText: 'y', newText: '' }])
+    assert.deepEqual(capturePreEditLocations({ sessionUpdate: 'tool_call', toolCallId: 't', name: 'edit_file', rawInput: input }),
+      [{ path: 'a' }, { path: 'a', line: 12 }])
+    const summary = project({ ...input, Description: '\u0001'.repeat(720) })
+    assert.equal(summary?.input.editCount, 2)
+    assert.equal(summary.input.StartLine, undefined)
+    const running = deriveAgyMirrorRowModel({ callId: 'c', argsRaw: JSON.stringify({ ...args, ...summary }) })
+    assert.match(running.summary, /拟改.*a.*2 段/)
+    assert.match(presentMirrorCall({ ...args, ...summary }).title, /Proposed edit.*a.*2 edits/)
+    assert.equal(deriveAgyMirrorRowModel({ callId: 'c', argsRaw: JSON.stringify({ ...args, tool: 'read_file' }) }).category, 'read')
+  }
+  const long = project({ Path: 'verylong/'.repeat(1000), Content: body })
+  assert.ok(Buffer.byteLength(JSON.stringify(long)) < 512)
+  assert.ok(long && !('Path' in long.input))
+  assert.equal(project({ Path: 'a', Edits: Array(800).fill({ Target: body, Replacement: '' }) })?.input.editCount, undefined)
+})
+
+test('fresh edit replay distinguishes final ACP, earlier ACP, proposed input, failed and unfinished receipts', async () => {
+  const placeholder = { run: 'old', step: 0, tool: 'tool', title: 'starting', input: { Path: 'stale' } }
+  for (const mode of ['actual', 'clipped', 'missing-before', 'earlier', 'input', 'failed', 'unknown']) {
+    const store = new AcpRunStore(), rec = store.create()
+    const step = rec.pushUpdate({ sessionUpdate: 'tool_call', toolCallId: 'e', status: 'pending' })
+    const args = { ...placeholder, run: rec.id, step }
+    const prefix = 'common\n'.repeat(mode === 'clipped' ? 4000 : 1400)
+    const diff = { type: 'diff', path: 'final.ts', oldText: prefix + 'old-tail', newText: prefix + 'actual-tail' }
+    const input = { Path: 'final.ts', Edits: [{ Target: 'proposed-before', Replacement: 'a'.repeat(6000) + 'planned-tail' }] }
+    rec.pushUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'e', name: 'edit_file', kind: 'edit', rawInput: input,
+      ...(mode === 'earlier' ? { content: [diff] } : mode === 'actual' ? { content: [{ ...diff, newText: 'early-only' }] } : {}) })
+    if (mode === 'unknown') rec.finish('stop')
+    else rec.pushUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'e', status: mode === 'failed' ? 'failed' : 'completed',
+      rawOutput: 'receipt-' + mode, content: mode === 'missing-before' ? [{ type: 'diff', path: 'final.ts', newText: 'new file' }] :
+        ['actual', 'clipped', 'failed'].includes(mode) ? [diff] : [{ type: 'content', content: { type: 'text', text: 'receipt-' + mode } }] })
+    const tool = defineAgyAcpMirrorTool(store)
+    const value = await tool.execute(args, {} as ToolRunContext)
+    validateJsonSchemaValue(tool.output.schema, value)
+    const content = tool.output.render(args, value as never)
+    const meta = JSON.parse(JSON.stringify(tool.output.presentationMeta!(args, value as never)))
+    assert.ok(meta.input.bodyOmitted)
+    assert.ok(mode === 'unknown' || content[0]?.type === 'text' && content[0].text === 'receipt-' + mode)
+    store.forget(rec.id)
+    const result = { content, meta, isError: false }
+    const host = defineAgyAcpMirrorTool(new AcpRunStore()).presentResult!(args, result)!
+    const client = deriveAgyMirrorRowModel({ kind: 'tool-result', callId: 'e', call: { name: 'agy_acp_tool', argsRaw: JSON.stringify(args) }, ...result })
+    assert.equal(client.filePath, 'final.ts')
+    assert.equal(client.diff, undefined)
+    assert.equal(host.card, 'generic')
+    const views = [JSON.stringify(host), client.outputText ?? '']
+    for (const view of views) {
+      if (mode === 'failed' || mode === 'unknown') {
+        assert.doesNotMatch(view, /planned-tail|actual-tail|proposed-before/)
+        assert.equal(client.state, 'error')
+        assert.match(client.outputText!, /receipt-failed|result unknown/i)
+      } else if (mode === 'input') {
+        assert.match(view, /proposed-before/); assert.match(view, /planned-tail/)
+        assert.match(view, /unverified/); assert.ok(Buffer.byteLength(meta.proposedPreview) < 3000)
+      } else if (mode === 'earlier') {
+        assert.match(view, /Earlier ACP diff/); assert.match(view, /actual-tail/); assert.doesNotMatch(view, /planned-tail/)
+      } else if (mode === 'missing-before') {
+        assert.match(view, /Incomplete ACP diff/); assert.match(view, /new file/)
+        assert.equal(client.filePathLine, undefined)
+      } else {
+        assert.match(view, /actual-tail/); assert.doesNotMatch(view, /planned-tail|early-only/)
+        if (mode === 'actual') {
+          assert.equal(client.filePathLine, 1401); assert.match(view, /final.ts:1401/)
+          assert.doesNotMatch(view, /common.*common/s)
+        } else {
+          assert.match(view, /Incomplete ACP diff/); assert.equal(client.filePathLine, undefined)
+        }
+      }
+    }
+  }
+})
+
+test('legacy results retain input or recorded details as unverified and suppress details on error or interruption', () => {
+  const args = { run: 'r', step: 0, tool: 'edit_file', input: { Path: 'a', Target: 'old-plan', Replacement: 'new-plan' } }
+  const content = [{ type: 'text' as const, text: 'receipt' }]
+  const call = { name: 'agy_acp_tool', argsRaw: JSON.stringify(args) }
+  for (const meta of [undefined, { diffs: [{ path: 'b', oldText: 'record-before', newText: 'record-after' }] }]) {
+    const host = presentMirrorResult(args, { meta, content, isError: false })
+    const client = deriveAgyMirrorRowModel({ callId: 'c', kind: 'tool-result', call, meta, content })
+    for (const view of [JSON.stringify(host), JSON.stringify(client)]) {
+      assert.match(view, meta ? /record-after/ : /new-plan/)
+      assert.match(view, meta ? /unverified|来源未记录/ : /Proposed edit|拟改/)
+    }
+    for (const stopped of [false, true]) {
+      const block = { meta: { ...meta, stopped }, content, isError: !stopped }
+      const row = deriveAgyMirrorRowModel({ callId: 'c', kind: 'tool-result', call, ...block })
+      const view = presentMirrorResult(args, block)
+      assert.equal(row.state, stopped ? 'stopped' : 'error')
+      assert.doesNotMatch(JSON.stringify([row, view]), /new-plan|record-after/)
+    }
+  }
+  const unknown = { content: [{ type: 'text' as const, text: 'Tool result unknown: no final execution receipt is available.' }], isError: false }
+  const row = deriveAgyMirrorRowModel({ kind: 'tool-result', callId: 'c', call, ...unknown })
+  assert.equal(row.state, 'error')
+  assert.doesNotMatch(JSON.stringify([row, presentMirrorResult(args, unknown)]), /new-plan/)
+
 })

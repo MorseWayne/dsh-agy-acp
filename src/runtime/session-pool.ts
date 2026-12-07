@@ -855,6 +855,15 @@ export class AcpSessionPool extends EventEmitter {
     return this.sessions.get(session.dshSessionKey) === session
   }
 
+  /** Do not trim history on a cold bind, a model switch, or a session without the reverse bridge. */
+  hasReadHistoryBinding(key: string, model: string): boolean {
+    const session = this.sessions.get(key)
+    if (!session?.hasMcpServers || session.routingModel !== model || this.opening.has(key)) return false
+    const route = session.modelRoutes.get(model)
+    return session.currentModel === (route?.value ?? model) &&
+      !(route?.kind === 'config' && route.effort && route.effort !== session.currentEffort)
+  }
+
   policyChanged(key: string): void {
     this.deps.sessionIndex?.delete(key)
     const turn = this.active.get(key)

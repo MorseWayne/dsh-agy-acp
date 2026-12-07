@@ -259,6 +259,7 @@ export const SessionsPanel = React.memo(function SessionsPanel({
         : h(
             'div',
             { className: 'agy-acp-list' },
+            h('div', { className: 'agy-acp-caption' }, '上下文占用取自 AGY 最近一次原生上报。DSH 压缩历史消息时单独估算用量。'),
             ...sessions.map((s: SessionSummary) => {
               const pct =
                 s.contextUsed != null && s.contextSize > 0

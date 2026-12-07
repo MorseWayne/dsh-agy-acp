@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.4.0] - 2026-12-08
+
+- In standard mode, large native edit and write calls put a short description in DSH history instead of a second copy of the edit body. Multi-part edits are recognized, and tool cards distinguish proposed changes from changes reported by ACP. Real tool inputs and receipts are unchanged.
+- Older successful native `read_file` results can become head/tail excerpts when a recovery tool is available. `agy_read_history` pages the recorded text without reopening the file. This policy leaves the latest 20 successful reads and all failed reads alone.
+- A read already trimmed by DSH can be shortened again only when it matches the host’s default trim and its event history can be verified. Its recovery link returns only what DSH kept, never the omitted middle.
+- The session panel now distinguishes AGY’s reported context usage from DSH’s history estimate. The host compaction threshold and the native session lifecycle are unchanged.
+
 ## [2.3.0] - 2026-12-07
 
 - Target DSH `0.2.3-alpha.4`. AGY runs on the local host and asks users to switch back to it when a session targets a remote host.

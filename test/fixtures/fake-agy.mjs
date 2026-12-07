@@ -459,6 +459,13 @@ async function handleRequest(id, method, params) {
         return await res.json()
       }
 
+      if (promptText.includes('DELEGATE_MCP_LARGE_WRITE')) {
+        const response = await callMcp(1, 'ops_write_file', { Path: 'notes', Content: '备'.repeat(2400) })
+        sendUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: response.result?.content?.[0]?.text } })
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+        return
+      }
+
       if (promptText.includes('DELEGATE_MCP_READ_IMAGE')) {
         const pending = callMcp(1, 'read_image', { file_path: '/fixture/not-host-io.png' })
         if (promptText.includes('PARALLEL')) await callMcp(2, 'ops_glob', { pattern: ['fixture'] })
@@ -786,6 +793,20 @@ async function handleRequest(id, method, params) {
           },
         },
       })
+      return
+    }
+
+    if (promptText.includes('MIRROR_EDIT_SIZE')) {
+      const large = !promptText.includes('SMALL')
+      const rawInput = { Path: 'notes', Edits: [
+        { Target: 'old', Replacement: large ? '备'.repeat(2400) : 'new', StartLine: 9 },
+        { Target: 'delete', Replacement: '' },
+      ] }
+      sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'tc_edit_size', name: 'edit_file', kind: 'edit',
+        title: large ? '备'.repeat(2400) : 'Edit notes', rawInput, status: 'in_progress', locations: [{ path: 'notes', line: 9 }] })
+      sendUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tc_edit_size', status: 'completed',
+        content: [{ type: 'diff', path: 'notes', oldText: 'old', newText: 'actual' }], rawOutput: 'edit receipt' })
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
       return
     }
 
