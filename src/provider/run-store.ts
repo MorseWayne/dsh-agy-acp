@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type { McpToolView } from '../common/mcp-step.ts'
 import type { FinishReason } from '@deepseek-ai/dsh-llm'
 import { acpFinishReason, type ToolIssue } from './finish-reason.ts'
 import { boundTailText, copyBoundedText, sanitizeToolPayload } from '../acp/payload-bounds.ts'
@@ -137,7 +138,7 @@ export class AcpRunRecording {
 
   /** True when this recording delegates `dsh-tools` reverse MCP calls as native DSH tool steps. */
   delegatesMcp = false
-  ptcBindings?: ReadonlySet<string>
+  listMcpTools?: McpToolView
   /** Monotonic next-to-consume index into `items`, preserved across deferred native tool spans. */
   cursor = 0
 
@@ -201,6 +202,7 @@ export class AcpRunRecording {
   /** Explicitly release only after the adapter consumes (or abandons) the final span. */
   releaseRecording(): void {
     this.released = true
+    this.listMcpTools = undefined
     this.pendingToolResults.clear()
     this.seenMidTurnMessages.clear()
     this.pendingMidTurnMessages.clear()

@@ -7,6 +7,7 @@ import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
 import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
+import type { McpToolView } from '../common/mcp-step.ts'
 import { resolveModelAccountRoute } from '../common/account-routing.ts'
 import { enforcesGeoFence, isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
@@ -190,7 +191,7 @@ export interface SessionPoolDeps {
   egressGuard?: EgressGuard
   sessionIndex?: SessionIndex
   usageStore?: UsageStore
-  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; ptcBindings?: ReadonlySet<string> }) => Promise<AcpMcpServerSpec[]>
+  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; listMcpTools?: McpToolView }) => Promise<AcpMcpServerSpec[]>
   log?: (msg: string) => void
 }
 
@@ -202,6 +203,7 @@ export interface SessionPoolDeps {
 export class AcpSessionPool extends EventEmitter {
   private readonly clients = new Map<string, AcpClient>()
   private readonly policies = new Map<string, string>()
+  private readonly auxiliaryTargets = new Map<string, Set<AbortController>>()
   private readonly opening = new Map<string, AbortController>()
   private readonly active = new Map<string, { controller: AbortController; launchPolicy: SessionPolicy; retire: boolean; permissions: TurnPermissions; done: Promise<void>; settle(): void }>()
   private readonly lifetime = new AbortController()
@@ -1035,7 +1037,7 @@ export class AcpSessionPool extends EventEmitter {
     model = '',
     exclude?: ReadonlySet<string>,
     systemPrompt?: { append: string; hash: string },
-    options?: { forceNew?: boolean; checkReplacementModel?: boolean; effort?: string; ptcBindings?: ReadonlySet<string> },
+    options?: { forceNew?: boolean; checkReplacementModel?: boolean; effort?: string; listMcpTools?: McpToolView },
   ): Promise<{ client: AcpClient; session: ManagedAcpSession; created: boolean }> {
     if (this.disposed || this.opening.has(key)) throw new Error('ACP session unavailable or opening')
     this.assertModelAccountAvailable(model)
@@ -1180,7 +1182,11 @@ export class AcpSessionPool extends EventEmitter {
         }
         this.releaseLiveSession(key)
       }
-      const mcpServers = await this.deps.getMcpServers?.(key, { preferHttp: supportsMcpHttp(launched.initResult), ptcBindings: options?.ptcBindings }) ?? []
+      const mcpServers = await this.deps.getMcpServers?.(key, {
+        preferHttp: supportsMcpHttp(launched.initResult),
+        listMcpTools: () => this.opening.get(key) === opening && !opening.signal.aborted
+          ? options?.listMcpTools?.() ?? [] : [],
+      }) ?? []
       opening.signal.throwIfAborted()
       if (sessionResult && mcpServers.length) {
         await this.finishHelperSession(client, launched.initResult, sessionResult.sessionId)
@@ -1416,6 +1422,22 @@ export class AcpSessionPool extends EventEmitter {
    * Never enters `this.sessions`, refuses all permissions, enforces `mode=default`, and cleans up immediately.
    */
   async runAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
+    const key = params.sessionKey
+    if (!key) return this.reportAuxiliaryPrompt(params)
+    const controller = new AbortController()
+    const targets = this.auxiliaryTargets.get(key) ?? new Set<AbortController>()
+    this.auxiliaryTargets.set(key, targets)
+    targets.add(controller)
+    try {
+      return await this.reportAuxiliaryPrompt({ ...params, signal: params.signal
+        ? AbortSignal.any([params.signal, controller.signal]) : controller.signal })
+    } finally {
+      targets.delete(controller)
+      if (!targets.size && this.auxiliaryTargets.get(key) === targets) this.auxiliaryTargets.delete(key)
+    }
+  }
+
+  private async reportAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
     if (!this.deps.log) return this.executeAuxiliaryPrompt(params)
     const purpose = diagnosticAuxiliaryPurpose(params.purpose)
     const startedAt = performance.now()
@@ -1444,11 +1466,7 @@ export class AcpSessionPool extends EventEmitter {
     const baseSignal = params.signal ? AbortSignal.any([this.lifetime.signal, params.signal]) : this.lifetime.signal
     baseSignal.throwIfAborted()
 
-    let cwd = params.sessionKey ? this.sessions.get(params.sessionKey)?.cwd : undefined
-    if (!cwd && params.sessionKey) {
-      try { cwd = this.policy(params.sessionKey).workspaceRoot } catch { /* fallback to workspaceRoot/cwd */ }
-    }
-    cwd = cwd || cfg.workspaceRoot || process.cwd()
+    const cwd = params.sessionKey ? this.policy(params.sessionKey).workspaceRoot : cfg.workspaceRoot || process.cwd()
 
     const requestedModel = params.model || cfg.defaultModel || ''
     this.assertModelAccountAvailable(requestedModel)
@@ -1477,6 +1495,7 @@ export class AcpSessionPool extends EventEmitter {
       let usageModel = requestedModel
       let unsub: (() => void) | undefined
       const onAbort = (): void => {
+        if (runSignal.reason instanceof SessionPolicyChangedError) { client?.dispose(runSignal.reason); return }
         if (acpSessionId && client?.isRunning) client.sessionCancel(acpSessionId)
       }
 
@@ -1484,6 +1503,7 @@ export class AcpSessionPool extends EventEmitter {
         runSignal.throwIfAborted()
         await this.assertEgressAllowed(lease.accountId, lease.env, runSignal)
         runSignal.throwIfAborted()
+        if (params.sessionKey && this.policy(params.sessionKey).workspaceRoot !== cwd) throw new SessionPolicyChangedError()
         const launched = await this.newClient(
           lease.accountId, { sessionId: '__auxiliary__', mode: 'read-only', workspaceRoot: cwd },
           lease.env,
@@ -2052,6 +2072,12 @@ export class AcpSessionPool extends EventEmitter {
     } finally {
       lease.release()
     }
+  }
+
+  workspaceChanged(key: string): void {
+    const reason = new SessionPolicyChangedError()
+    for (const controller of this.auxiliaryTargets.get(key) ?? []) controller.abort(reason)
+    this.invalidate(key, reason)
   }
 
   invalidate(key: string, reason?: Error): void {

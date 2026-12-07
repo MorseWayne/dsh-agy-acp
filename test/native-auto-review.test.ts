@@ -396,6 +396,7 @@ test('createNativeAutoReviewer sends purpose=auto-review with role-labelled sess
   const perms = hostPermissions(
     {
       agents: { get: (id) => (id === 'sess-auto-1' ? fakeAgent : undefined) },
+      workingDirectory: { environment: () => undefined },
       sandboxPolicy: { resolve: () => autoPolicy },
       permissionPresets: { current: () => 'auto' },
       approval: {

@@ -27,6 +27,7 @@ import {
   type McpToolCatalogSnapshot,
   type ReviewProviderOption,
 } from './common/types.ts'
+import { scopedToolView } from './common/mcp-step.ts'
 import { ReverseMcpBridge } from './mcp/server.ts'
 import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
 import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
@@ -49,14 +50,13 @@ import { EgressGuard } from './runtime/egress-guard.ts'
 import { AgyInstaller } from './runtime/env-setup.ts'
 import { hostPermissions, type QuestionService, type SessionAgent } from './runtime/host-permissions.ts'
 import { createNativeAutoReviewer } from './runtime/native-auto-review.ts'
-import { SessionPolicyChangedError } from './runtime/permission-manager.ts'
 import { SessionIndex } from './runtime/session-index.ts'
 import { AcpSessionPool } from './runtime/session-pool.ts'
 import { UsageStore } from './runtime/usage-store.ts'
 import { ENTERPRISE_WEB_LOGIN_DISABLED, registerAcpRoutes, type WebServerLike } from './transport/sse.ts'
 
 export const name = '@morsewayne/dsh-agy-acp'
-export const inject = ['llm', 'commands', 'agents', 'permissionPresets', 'approval', 'sandboxPolicy', 'sandbox']
+export const inject = ['llm', 'commands', 'agents', 'permissionPresets', 'approval', 'sandboxPolicy', 'sandbox', 'workingDirectory']
 
 interface HostToolSchema {
   name: string
@@ -123,6 +123,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     () => questions,
     nativeAutoReviewer,
   )
+  let toolRevision = 0
   let bridgeTools: DshToolsServiceLike | undefined
   const bridges = new Map<string, ReverseMcpBridge>()
   let archivedBridgeCalls = 0
@@ -424,17 +425,12 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
         if (!signal || !cfg.mcpBridge || bridges.get(key) !== bridge || bridgeTools !== tools) throw new Error('Inactive ACP tool bridge')
         return signal
       }
-      const ptcSchema = (name: string): HostToolSchema => ({
-        name,
-        description: `Use the arguments declared for ${name} in the host TypeScript ToolArgsMap.`,
-        parameters: { type: 'object', additionalProperties: true },
-      })
       const sessionTools = () => {
-        const entries = tools.getAll(owner)
-        if (entries.length !== 1 || entries[0]?.name !== WRAPPER_TOOL_NAME) return entries
+        if (!cfg.mcpBridge || bridges.get(key) !== bridge || bridgeTools !== tools || permissions.agent(key) !== owner) return []
         const active = runs.getActiveForOwner(key)
-        const bindings = active ? active.ptcBindings : opts?.ptcBindings
-        return Array.from(bindings ?? [], ptcSchema)
+        if (active) return pool.activeSignal(key) ? active.listMcpTools?.() ?? [] : []
+        permissions.readPolicy(key)
+        return opts?.listMcpTools?.() ?? []
       }
       const bridge = new ReverseMcpBridge({
         toolPolicy: () => effectivePolicy,
@@ -451,12 +447,8 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
               isError: true,
             }
           }
-          // Native and PTC dispatch both recheck the scoped root at call time.
-          // PTC bindings belong to this model step, not the initial MCP handshake.
-          const bindings = activeRec.ptcBindings
-          const schema = bindings === undefined ? tools.get(name, owner)
-            : bindings.has(name) && tools.get(WRAPPER_TOOL_NAME, owner) ? ptcSchema(name) : undefined
-          if (!schema) throw new Error('Tool not available to this DSH session')
+          const schema = sessionTools().find(tool => tool.name === name)
+          if (!schema) throw new Error('Tool not available in this DSH step')
           // agy may add its display-only summary even for strict tools which do not declare it.
           if (Object.hasOwn(args, 'toolSummary') && !Object.hasOwn(schema.parameters?.properties ?? {}, 'toolSummary')) {
             const { toolSummary: _, ...actualArgs } = args
@@ -506,8 +498,10 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
 
   const boundaryEvents = new Set(['sandbox/mode', 'approval/policy', 'permission/preset'])
   ctx.on('session/event' as never, ((session: { id: string }, event: { type: string; data?: { turn?: number } }) => {
-    if (event.type === 'working-directory/change') pool.invalidate(session.id, new SessionPolicyChangedError())
-    else if (boundaryEvents.has(event.type)) pool.policyChanged(session.id)
+    if (event.type === 'workspace-root/change') {
+      pool.workspaceChanged(session.id)
+      runs.closeOwnerTurn(session.id)
+    } else if (boundaryEvents.has(event.type)) pool.policyChanged(session.id)
     else if (event.type === 'turn/start' && typeof event.data?.turn === 'number') runs.beginHostTurn(session.id, event.data.turn)
     else if (event.type === 'turn/end' && typeof event.data?.turn === 'number') runs.endHostTurn(session.id, event.data.turn)
   }) as never, { global: true })
@@ -534,6 +528,16 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     return () => { readImage = undefined; readFileStream = undefined }
   })
   const adapter = new AcpAdapter({
+    scopeMcpTools(key, declared, codeMode) {
+      const tools = bridgeTools
+      const owner = permissions.agent(key)
+      const revision = toolRevision
+      return scopedToolView(declared, codeMode, name => {
+        if (!tools || bridgeTools !== tools || permissions.agent(key) !== owner) return false
+        // The PTC root exposes only run_code. Its SDK snapshot expires when registrations change.
+        return (!codeMode || revision === toolRevision) && Boolean(tools.get(name, owner))
+      })
+    },
     get readImage() { return readImage },
     get readFileStream() { return readFileStream },
     getConfig: () => cfg,
@@ -593,6 +597,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     const unlistenChange = sub.on(
       'tools/change' as never,
       (() => {
+        toolRevision++
         invalidateMcpToolCatalog()
         pool.notifyStatusChange()
       }) as never,

@@ -1,3 +1,4 @@
+import { scopedToolView, stepToolSchemas } from '../src/common/mcp-step.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolveConfig, validateConfigPatchInput } from '../src/common/config.ts'
@@ -407,4 +408,37 @@ test('MCP_TOOL_POLICY_PRESETS round-trip cleanly with matchMcpPolicyPreset and e
   const customized = resolveEffectiveMcpToolPolicy({ overrides: { workflow: 'eager' } })
   assert.equal(matchMcpPolicyPreset(customized), null)
   assert.equal(equalEffectiveMcpToolPolicy(customized, resolveEffectiveMcpToolPolicy()), false)
+})
+
+test('one running bridge rechecks the step and owner for lists, discovery and direct calls', async t => {
+  const declared = ['eager_example', 'lazy_example'].map(name => ({
+    name, description: 'step description', parameters: { type: 'object', properties: { visible: { type: 'string' } } },
+  }))
+  const live = new Set([...declared.map(tool => tool.name), 'other', 'run_code'])
+  let view = scopedToolView(stepToolSchemas(declared), false, name => live.has(name))
+  const bridge = new ReverseMcpBridge({
+    toolPolicy: resolveEffectiveMcpToolPolicy({ overrides: { eager_example: 'eager', lazy_example: 'lazy', bound: 'eager' } }),
+    listTools: () => view().map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
+    callTool: async name => ({ content: [], isError: !view().some(t => t.name === name) }),
+  })
+  await bridge.start()
+  t.after(() => bridge.dispose())
+  const spec = bridge.getHttpMcpServerSpec()!
+  const headers = Object.fromEntries(spec.headers!.map(h => [h.name, h.value]))
+  headers['Content-Type'] = 'application/json'
+  const list = async () => (await rpcCall(spec.url, headers, 1, 'tools/list')).result?.tools
+  const discover = async () => (await rpcCall(spec.url, headers, 2, 'tools/call', { name: 'dsh_discover_tools',
+    arguments: { names: ['lazy_example'] } })).result
+  assert.match(JSON.stringify(await list()), /eager_example/)
+  assert.match(JSON.stringify(await discover()), /step description/)
+  view = scopedToolView(stepToolSchemas([declared[0]!]), false, name => live.has(name))
+  assert.doesNotMatch(JSON.stringify(await list()), /lazy_example|dsh_discover_tools|other/)
+  assert.doesNotMatch(JSON.stringify(await discover()), /step description|inputSchema/)
+  assert.equal((await rpcCall(spec.url, headers, 3, 'tools/call', { name: 'lazy_example', arguments: {} })).result?.isError, true)
+  live.delete('eager_example')
+  assert.deepEqual(await list(), [])
+  view = scopedToolView(stepToolSchemas([], new Set(['bound'])), true, name => live.has(name))
+  assert.match(JSON.stringify(await list()), /bound/)
+  live.delete('run_code')
+  assert.deepEqual(await list(), [])
 })

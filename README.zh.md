@@ -92,7 +92,7 @@ src/
 
 ## 快速开始
 
-本分支适配 DSH **0.2.3-alpha.3**。Code Mode 只公开 `run_code`，桥接器从当前步骤的 `tools:sdk` 段读取可用工具名，参数类型以该段的 TypeScript 声明为准，嵌套调用由 DSH 校验。
+本分支适配 DSH **0.2.3-alpha.4**。ACP 仅在本机执行。使用 AGY 前请将远程会话切回本机。切换工作目录或主机会关闭旧 ACP 会话并撤销待决审批。Code Mode 只公开 `run_code`，桥接器从当前步骤的 `tools:sdk` 段读取可用工具名，参数类型以该段的 TypeScript 声明为准，嵌套调用由 DSH 校验。
 
 ### 环境要求
 - **Node.js `>= 24`**

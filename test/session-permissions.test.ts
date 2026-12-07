@@ -116,6 +116,7 @@ test('full access grants once; auto does not grant a residual request automatica
 test('host delegates to owning agent, refuses missing ownership and fails closed on partial confinement', async () => {
   const agent = { session: { id: 's' } }
   const host: Parameters<typeof hostPermissions>[0] = {
+    workingDirectory: { environment: () => undefined },
     agents: { get: id => id === 's' ? agent : undefined }, sandboxPolicy: { resolve: () => ws }, permissionPresets: { current: () => ws.preset },
     approval: { config: { policy: 'ask' }, overrideOf: () => undefined, request: async r => { assert.equal(r.agent, agent); assert.match(r.reason, /execute/); return 'allowed-once' } },
   }
@@ -128,6 +129,35 @@ test('host delegates to owning agent, refuses missing ownership and fails closed
     if (enforcement === 'partial') await assert.rejects(launch, /refusing/)
     else assert.deepEqual(await launch, ['runner', 'agy', 'acp'])
   }
+})
+
+test('a restored remote target and a host switch during approval reject local ACP at the same cwd', async () => {
+  let remote: { id: string; cwd: string } | undefined
+  const answer = Promise.withResolvers<string>()
+  const asked = Promise.withResolvers<void>()
+  const owner = { session: { id: 's' } }
+  const permissions = hostPermissions({
+    agents: { get: () => owner }, workingDirectory: { environment: () => remote },
+    permissionPresets: { current: () => ws.preset }, sandboxPolicy: { resolve: () => ws },
+    approval: { config: { policy: 'ask' }, overrideOf: () => undefined, request: async () => {
+      asked.resolve()
+      return answer.promise
+    } },
+  })
+  const decision = permissions.onPermission(req('execute'), 's', signal())
+  await asked.promise
+  remote = { id: 'build', cwd: ws.workspaceRoot }
+  answer.resolve('allowed-once')
+  assert.deepEqual(await decision, { outcome: { outcome: 'cancelled' } })
+  assert.throws(() => permissions.readPolicy('s'), /build/)
+  const pool = new AcpSessionPool({ ...fakeHost, ...permissions, accountProvider: createFixtureAccountProvider(),
+    getConfig: () => resolveConfig({}), resolveBin: () => assert.fail('remote target started a local process') })
+  try {
+    await assert.rejects(pool.getOrCreateSession('s', ws.workspaceRoot), /build/)
+    await assert.rejects(pool.runAuxiliaryPrompt({ sessionKey: 's', systemPromptAppend: '', systemFallbackBlock: { type: 'text', text: '' }, prompt: [] }), /build/)
+    remote = undefined
+    assert.equal(permissions.readPolicy('s').workspaceRoot, ws.workspaceRoot)
+  } finally { pool.dispose() }
 })
 
 test('two sessions with colliding native IDs remain isolated and tightening invalidates only its owner', async () => {
@@ -154,6 +184,7 @@ test('two sessions with colliding native IDs remain isolated and tightening inva
 test('auxiliary prompt fails closed when read-only sandbox confinement is partial', async () => {
   const agent = { session: { id: 's' } }
   const host: Parameters<typeof hostPermissions>[0] = {
+    workingDirectory: { environment: () => undefined },
     agents: { get: id => id === 's' ? agent : undefined },
     sandboxPolicy: { resolve: () => ws },
     permissionPresets: { current: () => ws.preset },
@@ -342,7 +373,7 @@ test('an in-flight permission tightening is reported as an intentional stop', as
   } as unknown as GenerateOptions))
   const finish = chunks.find(c => c.type === 'finish')
   assert.ok(finish?.reason.kind === 'aborted')
-  assert.match(finish.reason.failure?.message ?? '', /权限或工作目录已更改/)
+  assert.match(finish.reason.failure?.message ?? '', /执行主机已更改/)
   assert.equal(client.isRunning, false)
 })
 

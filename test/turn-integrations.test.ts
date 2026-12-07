@@ -83,6 +83,7 @@ test('native questions use the live owner and selected label, never a binary app
     return { answers: [{ id: q.id, selected: choice ? [q.options[1]!.label] : [] }] }
   } }
   const host = { agents: { get: () => owner }, sandboxPolicy: { resolve: () => policy }, permissionPresets: { current: () => policy.preset },
+    workingDirectory: { environment: () => undefined },
     approval: { config: { policy: 'ask' }, overrideOf: () => undefined, request: async () => { binaryCalls++; return 'allowed-once' } } }
   const p = hostPermissions(host, () => service)
   const req: RequestPermissionParams = { sessionId: 'test', toolCall: { sessionUpdate: 'tool_call', toolCallId: 'interaction_a', title: 'Choose', rawInput: {} },

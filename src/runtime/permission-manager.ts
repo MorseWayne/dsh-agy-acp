@@ -80,7 +80,7 @@ export function policyKey(policy: SessionPolicy): string {
 
 export class SessionPolicyChangedError extends Error {
   constructor() {
-    super('会话权限或工作目录已更改，本轮已停止。下一条消息将使用新设置。')
+    super('会话权限、工作目录或执行主机已更改，本轮已停止。下一条消息将使用新设置。')
   }
 }
 

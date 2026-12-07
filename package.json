@@ -1,6 +1,6 @@
 {
   "name": "@morsewayne/dsh-agy-acp",
-  "version": "2.2.3",
+  "version": "2.3.0-rc.1",
   "description": "Persistent Google Antigravity (agy acp) provider bridge for DeepSeek Harness — session/resume continuity, native chat tool cards, tiered reverse MCP gateway, anonymous egress geo-fence, multi-account 5h/7d quota scheduling, and native web console.",
   "icon": "./icon.svg",
   "type": "module",
@@ -35,11 +35,11 @@
     "./package.json": "./package.json"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0-alpha.2",
-    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.3",
-    "@deepseek-ai/dsh-commands": "0.2.3-alpha.3",
-    "@deepseek-ai/dsh-llm": "0.2.3-alpha.3",
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/cordis": "~4.2.0-alpha.3",
+    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-commands": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.4",
     "react": "^18.0.0"
   },
   "peerDependenciesMeta": {
@@ -51,11 +51,11 @@
     "@deepseek-ai/dsh-tools": { "optional": true }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0-alpha.2",
-    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.3",
-    "@deepseek-ai/dsh-commands": "0.2.3-alpha.3",
-    "@deepseek-ai/dsh-llm": "0.2.3-alpha.3",
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/cordis": "4.2.0-alpha.3",
+    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-commands": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.4",
     "@types/node": "^24.3.0",
     "react": "^18.0.0",
     "react-dom": "^18.0.0",

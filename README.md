@@ -92,7 +92,7 @@ Layered controls for default model/reasoning effort, cross-provider auto-review 
 
 ## Quick Start
 
-This checkout targets DSH **0.2.3-alpha.3**. In Code Mode the host exposes only `run_code`. The bridge reads binding names from the current step’s `tools:sdk` section. Argument types come from its TypeScript declarations, and DSH validates each nested call.
+This checkout targets DSH **0.2.3-alpha.4**. ACP execution is local only. Switch a remote session back to the local host before using AGY. Changing workspace or host closes the old ACP session and cancels its approvals. In Code Mode the host exposes only `run_code`. The bridge reads binding names from the current step’s `tools:sdk` section. Argument types come from its TypeScript declarations, and DSH validates each nested call.
 
 ### Requirements
 - **Node.js `>= 24`**

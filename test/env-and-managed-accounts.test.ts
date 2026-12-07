@@ -84,6 +84,7 @@ function mountFixturePlugin(cleanups: Array<() => void>, config: Partial<PluginC
       if (close) cleanups.push(close)
     },
     agents: { get: (id: string) => ({ session: { id } }) },
+    workingDirectory: { environment: () => undefined },
     sandboxPolicy: { resolve: ({ session }: { session: { id: string } }) => fakeHost.readPolicy(session.id) },
     permissionPresets: { current: () => 'danger-full-access' }, approval: { overrideOf: () => 'never' },
     sandbox: { confine: async (argv: string[], policy: { sessionId: string }) => {

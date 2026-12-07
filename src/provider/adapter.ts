@@ -3,6 +3,7 @@ import {
   LlmError,
   ReasoningEffortId,
   type ToolCallId,
+  type ToolSchema,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -21,6 +22,7 @@ import {
 } from '../acp/turn-outcome.ts'
 import { mapContextUsage } from '../acp/usage.ts'
 import { callUsageToTokenUsage, TranscriptUsageTailer } from '../acp/transcript-usage.ts'
+import { stepToolSchemas, type McpToolView } from '../common/mcp-step.ts'
 import { defaultEffort, effortLabel } from '../common/effort.ts'
 import { enforcesGeoFence, isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
@@ -69,6 +71,7 @@ export interface AcpAdapterDeps {
   getConfig: () => PluginConfig
   pool: AcpSessionPool
   runs: AcpRunStore
+  scopeMcpTools?: (key: string, declared: readonly ToolSchema[], codeMode: boolean) => McpToolView
   readImage?: ReadPromptImage
   readFileStream?: ReadPromptFile
   log?: (msg: string) => void
@@ -230,21 +233,22 @@ export class AcpAdapter extends LlmAdapter {
       throw new Error('Antigravity requires an identified DSH conversation turn; auxiliary calls cannot execute native tools')
     }
 
+    const cwd = this.deps.pool.policy(sessionKey).workspaceRoot
     const requestedModel = options.model || cfg.defaultModel || ''
     this.deps.pool.assertModelAccountAvailable(requestedModel)
     const hasMirrorTool = Boolean(options.tools?.some((t) => t.name === MIRROR_TOOL_NAME))
     const runCodeTool = options.tools?.find((t) => t.name === WRAPPER_TOOL_NAME)
     const isCodeMode = Boolean(runCodeTool) && !hasMirrorTool
     const bindings = isCodeMode ? ptcBindingNames(options.messages) : undefined
-    const availableToolNames = options.tools ? new Set(options.tools.map((t) => t.name)) : null
     const canMirrorNativeTools = hasMirrorTool || bindings?.has(MIRROR_TOOL_NAME) === true
     const canDelegateMcpTools = Boolean(options.tools?.length)
+    const declared = stepToolSchemas(options.tools ?? [], bindings)
+    const listMcpTools = this.deps.scopeMcpTools?.(sessionKey, declared, isCodeMode) ?? (() => declared)
     const driveMode: DriveRecordingMode = {
+      listMcpTools,
       canMirrorNativeTools,
       canDelegateMcpTools,
       isCodeMode,
-      availableToolNames,
-      ptcBindings: bindings,
     }
 
     // Only a result for the host step this recording actually emitted can resume it.
@@ -254,7 +258,8 @@ export class AcpAdapter extends LlmAdapter {
     let messages = options.messages as readonly PromptMessage[]
     let recoveryPolicy: string | undefined
     if (rec && continuation) {
-      rec.ptcBindings = bindings
+      rec.listMcpTools = listMcpTools
+      rec.delegatesMcp = canDelegateMcpTools && Boolean(this.recordingSessions.get(rec)?.session.hasMcpServers)
       const lastItemIndex = Math.max(...continuation.toolResults.map(entry => entry.itemIndex))
       const callId = encodeMirrorCallId(rec.id, lastItemIndex)
       const callIndex = options.messages.findLastIndex(m => m.role === 'assistant' &&
@@ -284,7 +289,6 @@ export class AcpAdapter extends LlmAdapter {
     }
 
     // 2. Fresh turn over persistent ACP session (with automatic 429/geo failover + 1x pre-output crash recovery).
-    const cwd = this.deps.pool.policy(sessionKey).workspaceRoot
     const triedAccounts = new Set<string>()
     let crashRetried = recoveryPolicy !== undefined
     let nextBlockIndex = 0
@@ -311,7 +315,7 @@ export class AcpAdapter extends LlmAdapter {
           requestedModel,
           triedAccounts.size > 0 ? triedAccounts : undefined,
           undefined,
-          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true, effort: options.reasoningEffort, ptcBindings: bindings },
+          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true, effort: options.reasoningEffort, listMcpTools },
         ))
       } catch (err) {
         if (err instanceof UnsupportedModelError && retryUnsupported(err)) continue
@@ -386,10 +390,8 @@ export class AcpAdapter extends LlmAdapter {
       let lazyToolCatalog: string | null = null
       if (session.hasMcpServers) {
         const effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
-        const sessionHostTools = bindings
-          ? Array.from(bindings, name => ({ name, description: undefined }))
-          : (options.tools ?? []).map((t) => ({ name: t.name, description: t.description }))
-        const scopedAvailableNames = bindings ?? availableToolNames
+        const sessionHostTools = listMcpTools()
+        const scopedAvailableNames = new Set(sessionHostTools.map(t => t.name))
         replacementGuidance = buildActiveReplacementGuidance(effectivePolicy, scopedAvailableNames)
         const lazyTools = sessionHostTools.filter(
           (t) =>
@@ -480,7 +482,7 @@ export class AcpAdapter extends LlmAdapter {
       )
       const rec = this.deps.runs.create(sessionKey, createPreEditLocator(policy.workspaceRoot))
       this.recordingSessions.set(rec, launch)
-      rec.ptcBindings = mode.ptcBindings
+      rec.listMcpTools = mode.listMcpTools
       rec.delegatesMcp = mode.canDelegateMcpTools && Boolean(session.hasMcpServers)
       // Retain the last known occupancy for terminal fallback if no fresh usage_update arrives.
       if (typeof session.contextUsed === 'number') rec.contextUsed = session.contextUsed
@@ -775,7 +777,7 @@ export class AcpAdapter extends LlmAdapter {
     yield* this.driveRecording(
       rec,
       0,
-      { canMirrorNativeTools: false, canDelegateMcpTools: false, isCodeMode: false, availableToolNames: null },
+      { listMcpTools: () => [], canMirrorNativeTools: false, canDelegateMcpTools: false, isCodeMode: false },
       options.signal,
     )
   }
@@ -788,7 +790,7 @@ export class AcpAdapter extends LlmAdapter {
     blockStart = 0,
     canRetryExit?: () => boolean,
   ): AsyncGenerator<StreamChunk, number | void> {
-    const { canMirrorNativeTools, canDelegateMcpTools, isCodeMode, availableToolNames } = mode
+    const { canMirrorNativeTools, canDelegateMcpTools, isCodeMode } = mode
     let idx = Math.max(startIndex, rec.cursor)
     let blockIdx = blockStart
     let openType: 'text' | 'reasoning' | null = null
@@ -1071,8 +1073,7 @@ export class AcpAdapter extends LlmAdapter {
           rec.cursor = Math.max(rec.cursor, idx)
           continue
         }
-        const declared = isCodeMode ? mode.ptcBindings : availableToolNames
-        if (declared && !declared.has(call.name)) {
+        if (!mode.listMcpTools().some(tool => tool.name === call.name)) {
           this.resolveMcpReceipt(rec, call.itemIndex, {
             content: [{ type: 'text', text: `Error: Tool "${call.name}" is not available in this DSH step` }],
             isError: true,
@@ -1108,7 +1109,7 @@ export class AcpAdapter extends LlmAdapter {
                 idx++
                 continue
               }
-              if (availableToolNames && !availableToolNames.has(nextCall.name)) {
+              if (!mode.listMcpTools().some(tool => tool.name === nextCall.name)) {
                 this.resolveMcpReceipt(rec, nextCall.itemIndex, {
                   content: [{ type: 'text', text: `Error: Tool "${nextCall.name}" is not available in this DSH step` }],
                   isError: true,
@@ -1321,11 +1322,10 @@ function isToolReadyToEmit(rec: AcpRunRecording, idx: number, tc: MergedToolCall
 }
 
 interface DriveRecordingMode {
-  readonly ptcBindings?: ReadonlySet<string>
+  readonly listMcpTools: McpToolView
   readonly canMirrorNativeTools: boolean
   readonly canDelegateMcpTools: boolean
   readonly isCodeMode: boolean
-  readonly availableToolNames: ReadonlySet<string> | null
 }
 
 interface PromptSession {
