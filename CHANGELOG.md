@@ -2,6 +2,12 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.3.0] - 2026-12-07
+
+- Target DSH `0.2.3-alpha.4`. AGY runs on the local host and asks users to switch back to it when a session targets a remote host.
+- Close the old ACP session and reverse MCP bridge when the workspace or execution host changes. Pending approvals expire, and a late tool receipt cannot restart the old prompt.
+- Limit reverse MCP tool listing, discovery, and calls to the tools declared for the current model step and available to its agent. Code Mode uses the current step’s `tools:sdk` bindings.
+
 ## [2.2.3] - 2026-12-07
 
 - When returning to a live or restored Antigravity chat after using another DSH provider, include a bounded text record of the intervening turns without re-running their tools. Ordinary follow-ups still send only the new input.
