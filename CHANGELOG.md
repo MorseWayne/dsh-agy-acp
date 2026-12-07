@@ -2,6 +2,12 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.5.0] - 2026-12-08
+
+- Reset the persistent ACP session on the next fresh turn after a new DSH `compact-checkpoint` appears (without interrupting an in-flight mid-turn continuation) and record `appliedCompactionId` in `SessionIndex` so restarts do not resume pre-compaction ACP bindings.
+- Pin the latest DSH compaction checkpoint summary at the top of `<prior_conversation_digest>` with a dedicated budget (up to 12,000 characters) so long recent tool output cannot crowd out established goals and decisions when rebuilding or failing over an ACP session.
+- Extend recoverable history excerpts to older AGY-issued reverse-MCP `bash` and native `run_command` outputs with an independent 12-result recent window, 512/512 head/tail excerpts, verified host-trim `v2` compatibility, and lossless paging through `agy_read_history`.
+
 ## [2.4.0] - 2026-12-08
 
 - In standard mode, large native edit and write calls put a short description in DSH history instead of a second copy of the edit body. Multi-part edits are recognized, and tool cards distinguish proposed changes from changes reported by ACP. Real tool inputs and receipts are unchanged.

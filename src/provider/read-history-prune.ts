@@ -2,18 +2,37 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { unknownEditReceipt } from '../common/mirror-presentation.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID } from '../common/types.ts'
-import { encodeMirrorCallId } from './run-store.ts'
+import { decodeMirrorCallId, encodeMirrorCallId } from './run-store.ts'
 
-const KEEP = 20
 const LIMIT = 2048
-const HEAD = 768
-const TAIL = 256
 // Cold history is indexed on demand, never at load or from a publishing observer.
 const PAGE = 64
 const SCAN_PER_STEP = 1024
 const REPLACE_PER_STEP = 16
-const STAMPS = { 1: '[AGY read history v1; sha256=', 2: '[AGY read history v2; sha256=' } as const
-type Version = keyof typeof STAMPS
+type Category = 'read' | 'command'
+type OriginKind = 'mirror-read' | 'mirror-command' | 'mcp-bash'
+type CallKind = OriginKind | 'mirror-pending'
+type Version = 1 | 2
+interface CategorySpec {
+  readonly keep: number
+  readonly head: number
+  readonly tail: number
+  readonly stamps: { readonly 1: string; readonly 2: string }
+}
+const CATEGORIES: Record<Category, CategorySpec> = {
+  read: {
+    keep: 20,
+    head: 768,
+    tail: 256,
+    stamps: { 1: '[AGY read history v1; sha256=', 2: '[AGY read history v2; sha256=' },
+  },
+  command: {
+    keep: 12,
+    head: 512,
+    tail: 512,
+    stamps: { 1: '[AGY command history v1; sha256=', 2: '[AGY command history v2; sha256=' },
+  },
+}
 // Exact default transform of alpha.4's dsh-compaction-tool-result-pruner.
 // This is not a parser for arbitrary "middle pruned" strings.
 const HOST_LIMIT = 8192, HOST_HEAD = 4096, HOST_TAIL = 1024
@@ -57,24 +76,50 @@ function singleReplacement(e: Event): number | undefined {
   const op = e.surfaceOp, source = sourceOf(e)
   return op && typeof op === 'object' && op.op === 'replace' && op.startSeq === source && op.endSeq === source ? source : undefined
 }
-function success(e: Event): Obj | undefined {
+function matchResult(e: Event, expected?: CallKind): { msg: Obj; origin: OriginKind; category: Category } | undefined {
   const msg = obj(e.data.message), meta = obj(e.data.meta), src = obj(msg?.source)
   if (e.type !== 'tool/result' || e.data.error !== undefined || !msg || msg.role !== 'tool' ||
       (msg.isError !== undefined && msg.isError !== false) || !Array.isArray(msg.content) ||
-      typeof msg.id !== 'string' || !msg.id || typeof msg.toolCallId !== 'string' || !msg.toolCallId || src?.kind !== 'tool' || src.callId !== msg.toolCallId ||
-      meta?.tool !== 'read_file' || meta.isError !== false || meta.stopped === true || meta.signal !== undefined ||
+      typeof msg.id !== 'string' || !msg.id || typeof msg.toolCallId !== 'string' || !msg.toolCallId || src?.kind !== 'tool' || src.callId !== msg.toolCallId) return
+  if (expected === 'mcp-bash' || (expected === undefined && meta?.tool === undefined)) {
+    if (decodeMirrorCallId(msg.toolCallId) === null) return
+    if (meta && (meta.tool !== undefined || meta.isError === true || meta.stopped === true || meta.signal !== undefined ||
+        (meta.exitCode !== undefined && meta.exitCode !== 0))) return
+    return { msg, origin: 'mcp-bash', category: 'command' }
+  }
+  if (!meta || meta.isError !== false || meta.stopped === true || meta.signal !== undefined ||
       (meta.exitCode !== undefined && meta.exitCode !== 0)) return
-  return msg
+  if (meta.tool === 'read_file' && (expected === undefined || expected === 'mirror-read' || expected === 'mirror-pending')) {
+    return { msg, origin: 'mirror-read', category: 'read' }
+  }
+  if (meta.tool === 'run_command' && (expected === undefined || expected === 'mirror-command' || expected === 'mirror-pending')) {
+    return { msg, origin: 'mirror-command', category: 'command' }
+  }
+  return
 }
-function nativeCall(id: unknown, name: unknown, args: unknown): id is string {
-  if (name !== MIRROR_TOOL_NAME || typeof id !== 'string' || typeof args !== 'string') return false
-  try {
-    const a = obj(JSON.parse(args))
-    // A pending ACP frame can have the placeholder name 'tool'. Only the final
-    // receipt can authenticate read_file. Never classify actual MCP by its ID.
-    return !!a && typeof a.run === 'string' && !!a.run && seq(a.step) && id === encodeMirrorCallId(a.run, a.step) &&
-      (a.tool === undefined || a.tool === 'tool' || a.tool === 'read_file')
-  } catch { return false }
+function classifyCall(id: unknown, name: unknown, args: unknown): CallKind | undefined {
+  if (typeof id !== 'string') return
+  if (name === MIRROR_TOOL_NAME) {
+    if (typeof args !== 'string') return
+    try {
+      const a = obj(JSON.parse(args))
+      // A pending ACP frame can have the placeholder name 'tool'. Only the final
+      // receipt can authenticate read_file or run_command. Never classify actual MCP by its ID.
+      if (!a || typeof a.run !== 'string' || !a.run || !seq(a.step) || id !== encodeMirrorCallId(a.run, a.step)) return
+      if (a.tool === 'read_file') return 'mirror-read'
+      if (a.tool === 'run_command') return 'mirror-command'
+      if (a.tool === undefined || a.tool === 'tool') return 'mirror-pending'
+      return
+    } catch { return }
+  }
+  if (name === 'bash' && decodeMirrorCallId(id) !== null) return 'mcp-bash'
+  return
+}
+function compatibleCall(expected: CallKind, actual: CallKind): CallKind | undefined {
+  if (expected === 'mcp-bash' || actual === 'mcp-bash') return expected === actual ? 'mcp-bash' : undefined
+  if (expected === 'mirror-pending') return actual
+  if (actual === 'mirror-pending') return expected
+  return expected === actual ? expected : undefined
 }
 function textOf(message: Obj): string | undefined {
   // Native mirror.render emits exactly one text block. Never concatenate
@@ -99,18 +144,19 @@ function possibleHostText(text: string): boolean {
     text.length <= 2 * (HOST_HEAD + HOST_TAIL) + HOST_MARK.length && text.includes(HOST_MARK, HOST_HEAD)
 }
 function digest(text: string): string { return createHash('sha256').update(text, 'utf16le').digest('hex') }
-function excerpt(text: string, original: number, hash: string, version: Version): string {
+function excerpt(text: string, original: number, hash: string, category: Category, version: Version): string {
+  const spec = CATEGORIES[category]
   // Bound the work independent of payload size, without splitting surrogate pairs.
-  const head = headOf(text, HEAD), tail = tailOf(text, TAIL)
+  const head = headOf(text, spec.head), tail = tailOf(text, spec.tail)
   // Bridge digests may clip the middle again. Keep the locator before even a multibyte head.
   const scope = version === 2 ? 'recover host-retained text only with' : 'recover with'
-  return `${STAMPS[version]}${hash}; ${scope} agy_read_history({"seq":${original}}). If on demand: dsh_call_tool({"name":"agy_read_history","arguments":{"seq":${original}}}).]\n${head}\n[… middle omitted …]\n${tail}`
+  return `${spec.stamps[version]}${hash}; ${scope} agy_read_history({"seq":${original}}). If on demand: dsh_call_tool({"name":"agy_read_history","arguments":{"seq":${original}}}).]\n${head}\n[… middle omitted …]\n${tail}`
 }
-function fingerprint(msg: Obj, version: Version): string | undefined {
+function fingerprint(msg: Obj, category: Category, version: Version): string | undefined {
   const text = textOf(msg)
   if (!text || text.length > 2 * LIMIT) return
   // A prefix is not authority. Lookup also verifies the prune event, exact source and entire excerpt.
-  const prefix = STAMPS[version]
+  const prefix = CATEGORIES[category].stamps[version]
   if (!text.startsWith(prefix)) return
   const hash = text.slice(prefix.length, prefix.length + 64)
   return /^[0-9a-f]{64}$/u.test(hash) ? hash : undefined
@@ -118,11 +164,11 @@ function fingerprint(msg: Obj, version: Version): string | undefined {
 
 // host exists only on B in A -> B -> C. It is a candidate, not authority to read A.
 interface HostEdge { origin: number; price: number; retainedPrice: number }
-interface Entry { assistant: number; original: number; large: boolean; host?: HostEdge }
-interface Receipt { replacement: number; hash: string; host?: HostEdge; validated?: true }
+interface Entry { assistant: number; original: number; origin: OriginKind; category: Category; large: boolean; host?: HostEdge }
+interface Receipt { replacement: number; hash: string; origin: OriginKind; category: Category; host?: HostEdge; validated?: true }
 interface Step {
   turn: number; step: number; assistant: number
-  ids: Set<string>; dispatched: Map<number, string>
+  ids: Map<string, CallKind>; dispatched: Map<number, { id: string; kind: CallKind }>
 }
 interface Index {
   cursor: number
@@ -131,7 +177,7 @@ interface Index {
   step?: Step
   // No event bodies, message objects, argument strings or slices of read output.
   nodes: Map<number, Entry>
-  recent: number[]
+  recent: Record<Category, number[]>
   older: Set<number>
   receipts: Map<number, Receipt>
   priced?: { original: number; at: number; price: number }
@@ -143,15 +189,16 @@ const pruning = new WeakSet<Session>()
 function indexOf(s: Session): Index {
   let i = indices.get(s)
   if (!i) {
-    i = { cursor: 0, inherited: s.inheritedEventCount, locked: false, nodes: new Map(), recent: [], older: new Set(), receipts: new Map(), rebuild: false }
+    i = { cursor: 0, inherited: s.inheritedEventCount, locked: false, nodes: new Map(), recent: { read: [], command: [] }, older: new Set(), receipts: new Map(), rebuild: false }
     indices.set(s, i)
   }
   return i
 }
-function track(i: Index, at: number) {
-  i.recent.push(at)
-  if (i.recent.length > KEEP) {
-    const old = i.recent.shift()!
+function track(i: Index, at: number, category: Category) {
+  const bucket = i.recent[category]
+  bucket.push(at)
+  if (bucket.length > CATEGORIES[category].keep) {
+    const old = bucket.shift()!
     if (i.nodes.get(old)?.large) i.older.add(old)
   }
 }
@@ -173,17 +220,17 @@ function fold(i: Index, e: Event, justCommitted = false) {
   // seqs. Reconcile from surface positions, never numerical range arithmetic.
   if (e.surfaceOp && e.surfaceOp !== 'append') {
     const from = singleReplacement(e), prior = from === undefined ? undefined : i.nodes.get(from)
-    const msg = success(e)
-    if (from !== undefined && prior && msg) {
-      // Count the existing read in its surface position. By default a foreign
+    const matched = prior ? matchResult(e, prior.origin) : undefined
+    if (from !== undefined && prior && matched) {
+      // Count the existing result in its surface position. By default a foreign
       // replacement is ineligible; only the first exact host edge can qualify.
-      const node: Entry = { original: prior.original, assistant: prior.assistant, large: false }
+      const node: Entry = { original: prior.original, assistant: prior.assistant, origin: prior.origin, category: prior.category, large: false }
       i.nodes.set(e.seq, node)
       if ((from === prior.original || prior.host) && (from >= i.inherited || e.seq < i.inherited) && price?.original === from && price.at === e.seq - 1) {
-        const version = prior.host ? 2 : 1, hash = fingerprint(msg, version)
-        const retained = textOf(msg)
+        const version: Version = prior.host ? 2 : 1, hash = fingerprint(matched.msg, prior.category, version)
+        const retained = textOf(matched.msg)
         if (hash !== undefined && (!prior.host || price.price === prior.host.retainedPrice)) {
-          i.receipts.set(from, { replacement: e.seq, hash, host: prior.host, validated: justCommitted || undefined })
+          i.receipts.set(from, { replacement: e.seq, hash, origin: prior.origin, category: prior.category, host: prior.host, validated: justCommitted || undefined })
         } else if (from === prior.original && retained !== undefined && possibleHostText(retained)) {
           // Cheap structural candidate. Defer exact A/B comparison until this
           // node actually ages out or its persisted v2 receipt is requested.
@@ -201,29 +248,44 @@ function fold(i: Index, e: Event, justCommitted = false) {
     const msg = obj(data.message), src = obj(msg?.source)
     if (e.surfaceOp !== 'append' || data.interrupted !== undefined || msg?.role !== 'assistant' || src?.kind !== 'model' ||
         src.provider !== PROVIDER_ID || !Array.isArray(msg.content) || !seq(data.turn) || !seq(data.step)) return
-    const ids = new Set<string>(), seen = new Set<string>()
+    const ids = new Map<string, CallKind>(), seen = new Set<string>()
     for (const raw of msg.content) {
       const b = obj(raw)
       if (b?.type !== 'tool-call' || typeof b.id !== 'string') continue
       if (seen.has(b.id)) ids.delete(b.id)
-      else if (nativeCall(b.id, b.name, b.arguments)) ids.add(b.id)
+      else {
+        const kind = classifyCall(b.id, b.name, b.arguments)
+        if (kind) ids.set(b.id, kind)
+      }
       seen.add(b.id)
     }
     if (ids.size) i.step = { assistant: e.seq, turn: data.turn, step: data.step, ids, dispatched: new Map() }
   } else if (d && data.turn === d.turn && data.step === d.step) {
-    if (e.type === 'tool/call' && nativeCall(data.callId, data.name, data.arguments) && d.ids.delete(data.callId)) {
-      d.dispatched.set(e.seq, data.callId)
+    if (e.type === 'tool/call' && typeof data.callId === 'string') {
+      const expected = d.ids.get(data.callId)
+      const actual = classifyCall(data.callId, data.name, data.arguments)
+      const narrowed = expected && actual ? compatibleCall(expected, actual) : undefined
+      if (narrowed) {
+        d.ids.delete(data.callId)
+        d.dispatched.set(e.seq, { id: data.callId, kind: narrowed })
+      }
     } else if (e.type === 'tool/result' && e.surfaceOp === 'append') {
       const source = sourceOf(e)
       if (source === undefined) return
-      const id = d.dispatched.get(source)
+      const call = d.dispatched.get(source)
       d.dispatched.delete(source)
-      const msg = success(e)
-      if (msg && id !== undefined && msg.toolCallId === id) {
-        const text = textOf(msg)
+      const matched = call ? matchResult(e, call.kind) : undefined
+      if (matched && call && matched.msg.toolCallId === call.id) {
+        const text = textOf(matched.msg)
         if (text !== undefined && unknownEditReceipt(text)) return
-        i.nodes.set(e.seq, { original: e.seq, assistant: d.assistant, large: e.seq >= i.inherited && overLimit(text ?? '') })
-        if (!i.rebuild) track(i, e.seq)
+        i.nodes.set(e.seq, {
+          original: e.seq,
+          assistant: d.assistant,
+          origin: matched.origin,
+          category: matched.category,
+          large: e.seq >= i.inherited && overLimit(text ?? ''),
+        })
+        if (!i.rebuild) track(i, e.seq, matched.category)
       }
     }
   }
@@ -243,10 +305,10 @@ async function advance(s: Session, i: Index, end: number, permitted?: () => bool
 }
 function rebuild(s: Session, i: Index) {
   const surface = s.surface.nodes, visible = new Set(surface), previous = i.nodes
-  i.nodes = new Map(); i.recent = []; i.older.clear()
+  i.nodes = new Map(); i.recent = { read: [], command: [] }; i.older.clear()
   for (const at of surface) {
-    const read = previous.get(at)
-    if (read && visible.has(read.assistant)) { i.nodes.set(at, read); track(i, at) }
+    const entry = previous.get(at)
+    if (entry && visible.has(entry.assistant)) { i.nodes.set(at, entry); track(i, at, entry.category) }
   }
   i.rebuild = false
 }
@@ -259,10 +321,11 @@ async function get(s: Session, at: number): Promise<Event | undefined> {
 function rewrittenData(data: Obj, msg: Obj, text: string): Obj {
   return { ...data, message: { ...msg, content: [{ ...(msg.content as Obj[])[0], text }] } }
 }
-async function verifyHostEdge(s: Session, retained: Event, edge: HostEdge, text: string): Promise<boolean> {
+async function verifyHostEdge(s: Session, retained: Event, edge: HostEdge, text: string, origin: OriginKind): Promise<boolean> {
   if (singleReplacement(retained) !== edge.origin || !possibleHostText(text) || edge.retainedPrice !== hostTextPrice(text)) return false
-  const a = await get(s, edge.origin), msg = a && success(a)
-  if (!a || a.surfaceOp !== 'append' || !msg) return false
+  const a = await get(s, edge.origin), matched = a && matchResult(a, origin)
+  if (!a || a.surfaceOp !== 'append' || !matched) return false
+  const msg = matched.msg
   const original = textOf(msg)
   if (original === undefined || unknownEditReceipt(original) || !overLimit(original, HOST_LIMIT) || edge.price !== hostTextPrice(original)) return false
   // A projected or rich source is not an exact original one-text rewrite.
@@ -288,15 +351,17 @@ export async function pruneAgyReadHistory(session: unknown, meter: ReadHistoryTo
     let inspected = 0
     for (const at of i.older) {
       if (inspected++ >= REPLACE_PER_STEP) break
+      const node = i.nodes.get(at)
+      if (!node) { i.older.delete(at); continue }
       const e = await get(s, at)
       if (signal?.aborted || !canCommit() || s.seq !== end || generation !== s.surface.contentGeneration) return 0
-      const raw = e && success(e), projected = e && obj(s.deriveEventMessage(e))
+      const matched = e && matchResult(e, node.origin), raw = matched?.msg, projected = e && obj(s.deriveEventMessage(e))
       const text = projected && Array.isArray(projected.content) ? textOf(projected) : undefined
       if (!e || !raw || !projected || text === undefined || !overLimit(text) ||
           (raw !== projected && !isDeepStrictEqual(raw, projected))) { i.older.delete(at); continue }
-      const node = i.nodes.get(at)!, host = node.host
+      const host = node.host
       if (host) {
-        const exact = await verifyHostEdge(s, e, host, text)
+        const exact = await verifyHostEdge(s, e, host, text, node.origin)
         if (signal?.aborted || !canCommit() || s.seq !== end || generation !== s.surface.contentGeneration) return 0
         if (!exact) { i.older.delete(at); node.large = false; continue }
       }
@@ -304,7 +369,7 @@ export async function pruneAgyReadHistory(session: unknown, meter: ReadHistoryTo
       if (!seq(price)) return 0
       if (host && price !== host.retainedPrice) { i.older.delete(at); continue }
       inputs.push(['compaction/prune', { shadowedRange: { start: at, end: at }, shadowedSeqs: [at], shadowedTokenCount: price }],
-        ['tool/result', rewrittenData(e.data, raw, excerpt(text, at, digest(text), host ? 2 : 1)),
+        ['tool/result', rewrittenData(e.data, raw, excerpt(text, at, digest(text), node.category, host ? 2 : 1)),
           { surfaceOp: { op: 'replace', startSeq: at, endSeq: at }, sourceEventSeqs: [at] }])
     }
     // No await between the final policy/TOCTOU checks and the atomic batch. A
@@ -327,30 +392,35 @@ export async function readAgyReadHistory(session: unknown, original: number, sig
     // Most bad guesses can be rejected without warming a cold log at all.
     // Once shadowed, a node seq can never rejoin the surface at that seq.
     if (i.cursor === s.seq || s.surface.nodes.includes(original)) return
-    const e = await get(s, original), raw = e && success(e), c = e && sourceOf(e)
-    if (signal?.aborted || !e || !raw || c === undefined || !overLimit(textOf(raw) ?? '')) return
+    const e = await get(s, original), c = e && sourceOf(e)
+    if (signal?.aborted || !e || c === undefined) return
     if (e.surfaceOp === 'append') {
       const call = await get(s, c)
-      if (signal?.aborted || !call || call.type !== 'tool/call' || call.data.turn !== e.data.turn || call.data.step !== e.data.step ||
-          call.data.callId !== raw.toolCallId || !nativeCall(call.data.callId, call.data.name, call.data.arguments)) return
-    } else if (singleReplacement(e) !== c || !possibleHostText(textOf(raw) ?? '')) return
+      const kind = call && call.type === 'tool/call' && call.data.turn === e.data.turn && call.data.step === e.data.step
+        ? classifyCall(call.data.callId, call.data.name, call.data.arguments) : undefined
+      const matched = kind ? matchResult(e, kind) : undefined
+      if (signal?.aborted || !call || !matched || call.data.callId !== matched.msg.toolCallId || !overLimit(textOf(matched.msg) ?? '')) return
+    } else {
+      const matched = matchResult(e)
+      if (singleReplacement(e) !== c || !matched || !possibleHostText(textOf(matched.msg) ?? '')) return
+    }
     await advance(s, i, s.seq, () => !signal?.aborted)
   }
   const receipt = i.receipts.get(original)
   if (!receipt || signal?.aborted) return
   const [e, emitted] = await Promise.all([get(s, original), get(s, receipt.replacement)])
-  const raw = e && success(e), rep = emitted && success(emitted)
+  const raw = e && matchResult(e, receipt.origin)?.msg, rep = emitted && matchResult(emitted, receipt.origin)?.msg
   if (signal?.aborted || !e || (receipt.host ? singleReplacement(e) !== receipt.host.origin : e.surfaceOp !== 'append') ||
       !raw || !emitted || singleReplacement(emitted) !== original || !rep ||
       rep.id !== raw.id || rep.toolCallId !== raw.toolCallId || emitted.data.turn !== e.data.turn || emitted.data.step !== e.data.step) return
   const text = textOf(raw)
   if (text === undefined || !overLimit(text) || digest(text) !== receipt.hash) return
-  const expected = excerpt(text, original, receipt.hash, receipt.host ? 2 : 1)
+  const expected = excerpt(text, original, receipt.hash, receipt.category, receipt.host ? 2 : 1)
   if (textOf(rep) !== expected) return
   if (receipt.host && !receipt.validated) {
     const projected = s.deriveEventMessage(e)
     if ((projected !== raw && !isDeepStrictEqual(projected, raw)) || !isDeepStrictEqual(rewrittenData(e.data, raw, expected), emitted.data) ||
-        !await verifyHostEdge(s, e, receipt.host, text) || signal?.aborted) return
+        !await verifyHostEdge(s, e, receipt.host, text, receipt.origin) || signal?.aborted) return
     receipt.validated = true // the durable log is immutable; paging B need not re-read A
   }
   return text

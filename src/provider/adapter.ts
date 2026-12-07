@@ -53,6 +53,7 @@ import {
   type ReadPromptImage,
   type ReadPromptFile,
   buildSystemPromptBlock,
+  latestCompactionId,
   prepareAuxiliarySystemPrompt,
   prepareSystemPrompt,
   type PromptMessage,
@@ -295,6 +296,7 @@ export class AcpAdapter extends LlmAdapter {
     }
 
     // 2. Fresh turn over persistent ACP session (with automatic 429/geo failover + 1x pre-output crash recovery).
+    const compactionId = latestCompactionId(messages)
     const triedAccounts = new Set<string>()
     let crashRetried = recoveryPolicy !== undefined
     let nextBlockIndex = 0
@@ -321,7 +323,13 @@ export class AcpAdapter extends LlmAdapter {
           requestedModel,
           triedAccounts.size > 0 ? triedAccounts : undefined,
           undefined,
-          { forceNew: Boolean(recoveryPolicy), checkReplacementModel: true, effort: options.reasoningEffort, listMcpTools },
+          {
+            forceNew: Boolean(recoveryPolicy),
+            checkReplacementModel: true,
+            effort: options.reasoningEffort,
+            listMcpTools,
+            compactionId,
+          },
         ))
       } catch (err) {
         if (err instanceof UnsupportedModelError && retryUnsupported(err)) continue

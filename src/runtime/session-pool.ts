@@ -108,6 +108,7 @@ export interface ManagedAcpSession {
   hasMcpServers?: boolean
   supportsSystemPromptAppend?: boolean
   appliedSystemHash?: string | null
+  appliedCompactionId?: string | null
   contextUsed: number | null
   contextSize: number
   lastActiveAt: number
@@ -1046,7 +1047,13 @@ export class AcpSessionPool extends EventEmitter {
     model = '',
     exclude?: ReadonlySet<string>,
     systemPrompt?: { append: string; hash: string },
-    options?: { forceNew?: boolean; checkReplacementModel?: boolean; effort?: string; listMcpTools?: McpToolView },
+    options?: {
+      forceNew?: boolean
+      checkReplacementModel?: boolean
+      effort?: string
+      listMcpTools?: McpToolView
+      compactionId?: string | null
+    },
   ): Promise<{ client: AcpClient; session: ManagedAcpSession; created: boolean }> {
     if (this.disposed || this.opening.has(key)) throw new Error('ACP session unavailable or opening')
     this.assertModelAccountAvailable(model)
@@ -1056,13 +1063,21 @@ export class AcpSessionPool extends EventEmitter {
     const policy = this.policy(key)
     if (cwd !== policy.workspaceRoot) throw new Error('DSH workspace changed during startup')
     const fingerprint = policyKey(policy)
-    if (options?.forceNew) {
-      this.deps.sessionIndex?.delete(key)
-    }
     const effort = options?.effort
     const effectiveExclude = this.excludeUnsupportedAccounts(model, exclude, effort)
     const existing = this.sessions.get(key)
     const current = this.clients.get(key)
+    const compactionId = options?.compactionId
+    const existingCompactionChanged = Boolean(
+      compactionId && existing && existing.appliedCompactionId !== compactionId,
+    )
+    const forceNew = Boolean(options?.forceNew || existingCompactionChanged)
+    if (forceNew) {
+      if (existingCompactionChanged) {
+        this.deps.log?.(`recreating ACP session "${key}" after DSH compaction (${compactionId})`)
+      }
+      this.deps.sessionIndex?.delete(key)
+    }
     const existingRoute = existing?.modelRoutes.get(model)
     const existingThought = selectOption(existing?.configOptions, 'thought_level')
     const liveEffort = existingThought?.currentValue ?? existing?.currentEffort
@@ -1073,7 +1088,7 @@ export class AcpSessionPool extends EventEmitter {
           liveEffort !== effort && !values(existingThought).some(option => option.value === effort))))
     )
     if (
-      !options?.forceNew && !refreshLive &&
+      !forceNew && !refreshLive &&
       // A model hint must not mask an unhealthy live account. Let the scheduler decide.
       (!options?.checkReplacementModel || effectiveExclude === exclude) &&
       existing &&
@@ -1092,7 +1107,7 @@ export class AcpSessionPool extends EventEmitter {
       return { client: current, session: existing, created: false }
     }
     // Only an idle, still-authorized live binding is eligible for a model handoff.
-    const preserve = options?.checkReplacementModel && model && !options.forceNew && existing && current?.isRunning &&
+    const preserve = options?.checkReplacementModel && model && !forceNew && existing && current?.isRunning &&
       this.policies.get(key) === fingerprint && this.accountStates().some(a => a.id === existing.accountId && a.enabled)
     if (!preserve && (existing || current)) this.invalidate(key)
     const opening = new AbortController()
@@ -1205,10 +1220,18 @@ export class AcpSessionPool extends EventEmitter {
       }
 
       this.assertAccountEnabled(lease.accountId)
-      const persisted = !options?.forceNew ? this.deps.sessionIndex?.get(key) : undefined
+      const persisted = !forceNew ? this.deps.sessionIndex?.get(key) : undefined
       const accountSource = this.accountSource(lease.accountId) ?? 'host'
+      const persistedCompactionMatches =
+        compactionId === undefined ||
+        compactionId === null ||
+        persisted?.appliedCompactionId === compactionId
+      if (persisted && !persistedCompactionMatches) {
+        this.deps.log?.(`starting a fresh ACP session for "${key}" after DSH compaction (${compactionId})`)
+      }
       const persistedMatches = Boolean(
         persisted &&
+        persistedCompactionMatches &&
         matchesBindingAccount(persisted, lease.accountId, accountSource) &&
         persisted.cwd === cwd &&
         persisted.policyFingerprint === fingerprint,
@@ -1304,6 +1327,9 @@ export class AcpSessionPool extends EventEmitter {
       })
       const configOptions = selected?.configOptions ?? sessionResult.configOptions ?? []
       const appliedSystemHash = resumedFromDisk ? (persisted?.appliedSystemHash ?? null) : null
+      const appliedCompactionId = resumedFromDisk
+        ? (persisted?.appliedCompactionId ?? compactionId ?? null)
+        : (compactionId ?? null)
       const mcpTransport: ManagedAcpSession['mcpTransport'] =
         mcpServers.length === 0
           ? 'none'
@@ -1332,6 +1358,7 @@ export class AcpSessionPool extends EventEmitter {
         hasMcpServers: mcpServers.length > 0,
         supportsSystemPromptAppend,
         appliedSystemHash,
+        appliedCompactionId,
         contextUsed: null,
         contextSize: 0,
         lastActiveAt: Date.now(),
@@ -1358,6 +1385,7 @@ export class AcpSessionPool extends EventEmitter {
         cwd: session.cwd,
         policyFingerprint: fingerprint,
         appliedSystemHash: session.appliedSystemHash,
+        appliedCompactionId: session.appliedCompactionId,
         ...(session.title ? { title: session.title } : {}),
       })
       this.emitStatus()

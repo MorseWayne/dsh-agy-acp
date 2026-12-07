@@ -69,9 +69,19 @@ test('SessionIndex persists atomically with 0600 mode, enforces LRU cap & TTL ex
     assert.equal(idx2.get('s1'), undefined)
     assert.equal(idx2.get('s2')?.acpSessionId, 'acp-2')
 
-    idx2.updateMeta('s2', { title: '更新后标题', appliedSystemHash: 'hash-new', touch: true })
+    idx2.updateMeta('s2', { title: '更新后标题', appliedSystemHash: 'hash-new', appliedCompactionId: 'cmp-1', touch: true })
     assert.equal(idx2.get('s2')?.title, '更新后标题')
     assert.equal(idx2.get('s2')?.appliedSystemHash, 'hash-new')
+    assert.equal(idx2.get('s2')?.appliedCompactionId, 'cmp-1')
+
+    const idx3 = new SessionIndex({
+      filePath,
+      maxEntries: 3,
+      maxAgeMs: 10_000,
+      now: () => fakeNow,
+    })
+    idx3.load()
+    assert.equal(idx3.get('s2')?.appliedCompactionId, 'cmp-1')
 
     // Advance past TTL for s3 & s4 while s2 was touched at fakeNow -> advance 9s after updating s2 at +2s
     fakeNow += 2_000

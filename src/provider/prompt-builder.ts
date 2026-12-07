@@ -7,7 +7,7 @@ import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../common/type
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
 export interface PromptMessage {
   readonly role: string
-  readonly source?: { readonly kind?: string; readonly provider?: string; readonly form?: string }
+  readonly source?: { readonly kind?: string; readonly provider?: string; readonly form?: string; readonly compactionId?: string }
   readonly toolCallId?: unknown
   readonly isError?: boolean
   readonly content: readonly HostBlock[]
@@ -28,11 +28,30 @@ export interface PreparedSystemPrompt {
 }
 
 const DEFAULT_DIGEST_BUDGET_CHARS = 24_000
+const MAX_CHECKPOINT_DIGEST_CHARS = 12_000
 const MAX_RECENT_DIGEST_TEXT_CHARS = 8_000
 const MAX_OLDER_DIGEST_TEXT_CHARS = 3_500
 const MAX_DIGEST_TOOL_RESULT_CHARS = 1_000
 const MAX_DIGEST_TOOL_ARGS_CHARS = 400
 const LEGACY_MIRROR_TOOL_NAMES = new Set<string>([MIRROR_TOOL_NAME, 'agy_tool'])
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+function isCompactCheckpointMessage(msg: PromptMessage | undefined): boolean {
+  return Boolean(msg && msg.role === 'user' && msg.source?.kind === 'compact-checkpoint')
+}
+
+/** Return the newest durable DSH compaction checkpoint identity present in the surface, if any. */
+export function latestCompactionId(messages: readonly PromptMessage[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!msg || !isCompactCheckpointMessage(msg)) continue
+    const id = msg.source?.compactionId?.trim()
+    if (id && id.length <= 256 && !CONTROL_CHAR_RE.test(id)) return id
+    const body = extractBlocksPlainText(msg.content).trim()
+    if (body) return `checkpoint:${createHash('sha256').update(body).digest('hex').slice(0, 32)}`
+  }
+  return null
+}
 
 export const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024
 export const MAX_TEXT_ATTACHMENT_BYTES = 1024 * 1024
@@ -363,15 +382,46 @@ function isLegacyToolResultOnlyMessage(msg: PromptMessage): boolean {
   return hasToolResult
 }
 
+function formatCheckpointForDigest(msg: PromptMessage, maxChars: number): string {
+  const body = extractBlocksPlainText(msg.content).trim()
+  if (!body) return ''
+  const prefix = '[user]: '
+  const cap = Math.max(0, maxChars - prefix.length)
+  if (cap <= 0) return clipText(prefix + body, maxChars)
+  return `${prefix}${clipHeadTail(body, cap)}`
+}
+
 function buildConversationDigest(earlier: readonly PromptMessage[], budgetChars: number): string {
+  let latestCheckpointIdx = -1
+  for (let i = earlier.length - 1; i >= 0; i--) {
+    if (isCompactCheckpointMessage(earlier[i])) {
+      latestCheckpointIdx = i
+      break
+    }
+  }
+
+  let checkpointLine = ''
+  if (latestCheckpointIdx >= 0) {
+    const checkpointCap = Math.min(budgetChars, MAX_CHECKPOINT_DIGEST_CHARS, Math.max(256, Math.floor(budgetChars * 0.55)))
+    checkpointLine = formatCheckpointForDigest(earlier[latestCheckpointIdx]!, checkpointCap)
+    if (checkpointLine.length > budgetChars) {
+      checkpointLine = clipHeadTail(checkpointLine, budgetChars)
+    }
+  }
+
+  const tailBudget = checkpointLine
+    ? Math.max(0, budgetChars - checkpointLine.length - 1)
+    : budgetChars
   const selectedReversed: string[] = []
   let usedChars = 0
   let recentConversationMessages = 0
+  const stopIdx = latestCheckpointIdx >= 0 ? latestCheckpointIdx + 1 : 0
 
-  for (let i = earlier.length - 1; i >= 0; i--) {
+  for (let i = earlier.length - 1; i >= stopIdx; i--) {
     const msg = earlier[i]
     if (!msg || msg.role === 'system') continue
     if (msg.source?.kind === 'runtime-context') continue
+    if (isCompactCheckpointMessage(msg)) continue
 
     const isRecentTextTurn = (msg.role === 'assistant' || msg.role === 'user') && recentConversationMessages < 2
     const maxTextChars = isRecentTextTurn ? MAX_RECENT_DIGEST_TEXT_CHARS : MAX_OLDER_DIGEST_TEXT_CHARS
@@ -382,9 +432,11 @@ function buildConversationDigest(earlier: readonly PromptMessage[], budgetChars:
     }
 
     const cost = line.length + (selectedReversed.length > 0 ? 1 : 0)
-    if (usedChars + cost > budgetChars) {
-      if (selectedReversed.length === 0 && budgetChars > 16) {
-        selectedReversed.push(clipHeadTail(line, budgetChars))
+    if (usedChars + cost > tailBudget) {
+      if (selectedReversed.length === 0 && !checkpointLine && tailBudget > 16) {
+        selectedReversed.push(clipHeadTail(line, tailBudget))
+      } else if (selectedReversed.length === 0 && checkpointLine && tailBudget > 128) {
+        selectedReversed.push(clipHeadTail(line, tailBudget))
       }
       break
     }
@@ -392,7 +444,11 @@ function buildConversationDigest(earlier: readonly PromptMessage[], budgetChars:
     usedChars += cost
   }
 
-  return selectedReversed.reverse().join('\n')
+  const tail = selectedReversed.reverse()
+  if (checkpointLine) {
+    return tail.length > 0 ? `${checkpointLine}\n${tail.join('\n')}` : checkpointLine
+  }
+  return tail.join('\n')
 }
 
 function formatMessageForDigest(msg: PromptMessage, maxTextChars = MAX_OLDER_DIGEST_TEXT_CHARS): string {

@@ -20,6 +20,7 @@ export interface PersistedSessionBinding {
   cwd: string
   policyFingerprint: string
   appliedSystemHash?: string | null
+  appliedCompactionId?: string | null
   title?: string
   updatedAt: number
 }
@@ -77,6 +78,11 @@ function sanitizeBinding(raw: unknown, keyFallback: string): PersistedSessionBin
     out.appliedSystemHash = rec.appliedSystemHash
   } else if (rec.appliedSystemHash === null) {
     out.appliedSystemHash = null
+  }
+  if (typeof rec.appliedCompactionId === 'string' && isSafeString(rec.appliedCompactionId, 256)) {
+    out.appliedCompactionId = rec.appliedCompactionId
+  } else if (rec.appliedCompactionId === null) {
+    out.appliedCompactionId = null
   }
   if (typeof rec.title === 'string' && rec.title.trim()) {
     const cleanTitle = sanitizeDiagnosticText(rec.title, 120)
@@ -200,7 +206,7 @@ export class SessionIndex {
 
   updateMeta(
     dshSessionKey: string,
-    patch: { appliedSystemHash?: string | null; title?: string; touch?: boolean },
+    patch: { appliedSystemHash?: string | null; appliedCompactionId?: string | null; title?: string; touch?: boolean },
   ): void {
     this.ensureLoaded()
     const current = this.entries.get(dshSessionKey)
@@ -208,6 +214,7 @@ export class SessionIndex {
     const next: PersistedSessionBinding = {
       ...current,
       ...(patch.appliedSystemHash !== undefined ? { appliedSystemHash: patch.appliedSystemHash } : {}),
+      ...(patch.appliedCompactionId !== undefined ? { appliedCompactionId: patch.appliedCompactionId } : {}),
       ...(patch.title !== undefined
         ? { title: sanitizeDiagnosticText(patch.title, 120) || undefined }
         : {}),

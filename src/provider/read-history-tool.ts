@@ -11,7 +11,7 @@ const splitsPair = (text: string, offset: number) => offset > 0 && offset < text
 export function defineReadHistoryTool(lookup = readAgyReadHistory) {
   return defineTool({
     name: READ_HISTORY_TOOL_NAME,
-    description: 'Read the recorded output cited by an AGY excerpt in this session. Host-trimmed excerpts return only what DSH kept. Does not reopen the file.',
+    description: 'Read the recorded output cited by an AGY read or command excerpt in this session. Host-trimmed excerpts return only what DSH kept. Does not reopen files or rerun commands.',
     parameters: {
       seq: { type: 'integer', required: true, description: 'Exact result sequence printed in the excerpt.' },
       offset: { type: 'integer', description: 'Omit to start; otherwise use nextOffset from the previous page.' },
@@ -32,7 +32,7 @@ export function defineReadHistoryTool(lookup = readAgyReadHistory) {
       if (!exec.agent?.session) throw new Error('This tool requires the current session.')
       const text = await lookup(exec.agent.session, seq, exec.signal)
       exec.signal.throwIfAborted()
-      if (text === undefined) throw new Error('No recoverable AGY read excerpt at this sequence in this session.')
+      if (text === undefined) throw new Error('No recoverable AGY read excerpt or command output at this sequence in this session.')
       if (offset > text.length || splitsPair(text, offset)) throw new Error('Invalid page offset for this recorded output.')
       let end = Math.min(offset + PAGE, text.length)
       if (splitsPair(text, end)) end--
