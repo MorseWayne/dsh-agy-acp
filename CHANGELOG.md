@@ -2,6 +2,10 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.5.1] - 2026-12-08
+
+- Declare `"engines": { "dsh": "^0.2.3-alpha.4" }` in `package.json` so DSH plugin compatibility checks and community market indexes (such as `awesome-dsh-plugin`) recognize the supported DSH version range directly.
+
 ## [2.5.0] - 2026-12-08
 
 - Reset the persistent ACP session on the next fresh turn after a new DSH `compact-checkpoint` appears (without interrupting an in-flight mid-turn continuation) and record `appliedCompactionId` in `SessionIndex` so restarts do not resume pre-compaction ACP bindings.
