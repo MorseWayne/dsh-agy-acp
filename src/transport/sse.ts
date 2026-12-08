@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ACCOUNT_ID_RE, validateAccountLabel, validateGcpLocation, validateGcpProjectId, validateProxyUrl } from '../common/account-validation.ts'
+import { accountVerificationErrorCode } from '../common/account-verification.ts'
 import { validateConfigPatchInput } from '../common/config.ts'
 import {
   PROVIDER_ID,
@@ -430,6 +431,14 @@ export function registerAcpRoutes(
       sendJson(res, 200, { ok: true, status: pool.getStatus() })
     } catch (err) {
       // Never expose child stderr, slot paths, sandbox argv or inherited env values.
+      if (err instanceof AccountQuotaError && err.verificationKind) {
+        sendJson(res, err.status, {
+          error: err.message,
+          code: accountVerificationErrorCode(err.verificationKind),
+          status: pool.getStatus(),
+        })
+        return
+      }
       sendJson(res, err instanceof AccountQuotaError ? err.status : 503,
         { error: err instanceof AccountQuotaError ? err.message : '无法在对应账号的只读环境中查询配额' })
     }

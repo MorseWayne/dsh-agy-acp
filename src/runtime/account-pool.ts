@@ -4,6 +4,12 @@ import { lstatSync, realpathSync } from 'node:fs'
 import os from 'node:os'
 import { AUTO_ACCOUNT_ID, classifyModelFamily, compactModelAccountRouting, equalModelAccountRouting, resolveModelAccountRoute } from '../common/account-routing.ts'
 import { maskProxyUrlForDisplay } from '../common/account-validation.ts'
+import {
+  classifyAccountVerificationError,
+  formatAccountVerificationReason,
+  isAccountVerificationError,
+  type AccountVerificationKind,
+} from '../common/account-verification.ts'
 import { isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type {
@@ -27,13 +33,14 @@ export { classifyModelFamily }
 
 export const NO_ENABLED_ACCOUNTS = '没有已启用的 Antigravity 账号。请添加账号或启用已有账号。'
 
-const TOS_VIOLATION_PATTERNS: readonly RegExp[] = [
+const HARD_TOS_VIOLATION_PATTERNS: readonly RegExp[] = [
   /\btos[_ -]?violation\b/i,
   /\bterms\s+of\s+service\b[\s\S]{0,60}\b(?:violat|suspend|ban|terminat|disable|restrict)/i,
   /\b(?:violat|suspend|ban|terminat|disable|restrict)\w*\b[\s\S]{0,60}\bterms\s+of\s+service\b/i,
   /\b(?:account|user)\s+(?:has\s+been\s+)?(?:suspended|banned|disabled|terminated|restricted)\b/i,
-  /\b(?:validation_required|account_restricted|abuse_detected)\b/i,
+  /\b(?:account_restricted|abuse_detected)\b/i,
 ]
+const VALIDATION_REQUIRED_PATTERN = /\bvalidation_required\b/i
 
 const LOOPBACK_NO_PROXY_ENTRIES = ['127.0.0.1', 'localhost', '::1'] as const
 
@@ -46,16 +53,18 @@ const PROXY_ENV_KEYS = [
   'all_proxy',
 ] as const
 
-export type AccountErrorCategory = 'tos' | 'geo' | 'quota' | 'other'
+export type AccountErrorCategory = 'tos' | 'verification' | 'geo' | 'quota' | 'other'
 
 export function isTosViolationError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? '')
   if (!msg) return false
-  return TOS_VIOLATION_PATTERNS.some((re) => re.test(msg))
+  if (HARD_TOS_VIOLATION_PATTERNS.some((re) => re.test(msg))) return true
+  if (VALIDATION_REQUIRED_PATTERN.test(msg) && !isAccountVerificationError(error)) return true
+  return false
 }
 
 export function isQuotaOrRateLimitError(error: unknown): boolean {
-  if (isTosViolationError(error)) return false
+  if (isTosViolationError(error) || isAccountVerificationError(error)) return false
   const msg = error instanceof Error ? error.message : String(error ?? '')
   const lower = msg.toLowerCase()
   return (
@@ -84,15 +93,23 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
 ]
 
 export function isAuthFailureError(error: unknown): boolean {
-  if (isTosViolationError(error) || isGeoUnsupportedError(error) || isQuotaOrRateLimitError(error)) return false
+  if (
+    isTosViolationError(error) ||
+    isAccountVerificationError(error) ||
+    isGeoUnsupportedError(error) ||
+    isQuotaOrRateLimitError(error)
+  ) {
+    return false
+  }
   const msg = error instanceof Error ? error.message : String(error ?? '')
   if (!msg) return false
   return AUTH_FAILURE_PATTERNS.some((re) => re.test(msg))
 }
 
-/** Classifies an upstream/account failure by strict risk precedence: TOS > geo > quota > other. */
+/** Classifies an upstream/account failure by strict risk precedence: TOS > verification > geo > quota > other. */
 export function classifyAccountError(error: unknown): AccountErrorCategory {
   if (isTosViolationError(error)) return 'tos'
+  if (isAccountVerificationError(error)) return 'verification'
   if (isGeoUnsupportedError(error)) return 'geo'
   if (isQuotaOrRateLimitError(error)) return 'quota'
   return 'other'
@@ -128,6 +145,7 @@ export function mergeLoopbackNoProxy(existing: string | undefined): string {
 
 const BLOCK_REASON = {
   missing: '账号不存在', disabled: '账号已停用', excluded: '本次请求已排除此账号', tos: 'TOS 风控隔离',
+  verification: '账号需完成 Google 身份验证或资格确认（已暂停自动轮换）',
   geo: '账号网络出口处于地域熔断期', cooldown: '模型大类处于冷却期', quota: '模型大类配额耗尽',
 } as const
 interface AccountBlock {
@@ -142,6 +160,9 @@ interface InternalAccountState {
   geoBlockedUntil?: number
   tosBlockedAt?: number
   tosBlockedReason?: string
+  verificationBlockedAt?: number
+  verificationKind?: AccountVerificationKind
+  verificationReason?: string
   lastError: string | null
   lastUsedAt: number | null
 }
@@ -562,6 +583,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     const candidates: InternalAccountState[] = []
     let earliestReset = Number.POSITIVE_INFINITY
     let tosBlockedCount = 0
+    let verificationBlockedCount = 0
 
     const strict = rule?.fallback === 'strict'
     const profiles = strict ? [this.accounts.get(rule.accountId)] : this.accounts.values()
@@ -570,6 +592,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       if (block) {
         if (strict) throw new Error(`模型“${model}”已严格锁定到账号“${rule.accountId}”：${BLOCK_REASON[block.kind]}`)
         if (block.kind === 'tos') tosBlockedCount++
+        if (block.kind === 'verification') verificationBlockedCount++
         if (block.until !== undefined) earliestReset = Math.min(earliestReset, block.until)
       } else if (acc) {
         candidates.push(acc)
@@ -581,6 +604,11 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       if (tosBlockedCount > 0 && !Number.isFinite(earliestReset)) {
         throw new Error(
           `No healthy accounts available for ${scope}: ${tosBlockedCount} account(s) quarantined due to TOS violation`,
+        )
+      }
+      if (verificationBlockedCount > 0 && !Number.isFinite(earliestReset)) {
+        throw new Error(
+          `No healthy accounts available for ${scope}: ${verificationBlockedCount} account(s) require Google account verification or license eligibility`,
         )
       }
       const waitHint = Number.isFinite(earliestReset)
@@ -636,8 +664,19 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   }
 
   markAuthVerified(accountId: string): void {
-    if (!this.accounts.has(accountId)) return
+    const acc = this.accounts.get(accountId)
+    if (!acc) return
+    const clearedVerification = acc.verificationBlockedAt !== undefined
+    if (clearedVerification) {
+      acc.verificationBlockedAt = undefined
+      acc.verificationKind = undefined
+      acc.verificationReason = undefined
+      acc.lastError = null
+    }
     this.opts.onAuthObserved?.(accountId, 'verified')
+    if (clearedVerification) {
+      this.emit('change')
+    }
   }
 
   reportSuccess(accountId: string, model: string): void {
@@ -647,6 +686,9 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     const state = this.getOrCreateFamily(acc, family)
     state.consecutiveFailures = 0
     state.cooldownUntil = undefined
+    acc.verificationBlockedAt = undefined
+    acc.verificationKind = undefined
+    acc.verificationReason = undefined
     acc.lastError = null
     this.opts.onAuthObserved?.(accountId, 'verified')
     this.emit('change')
@@ -668,6 +710,15 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       acc.tosBlockedReason = safeMessage || 'TOS_VIOLATION'
       this.opts.log?.(
         `account "${accountId}" quarantined due to TOS/account-restriction violation (failover halted): ${acc.tosBlockedReason}`,
+      )
+    } else if (category === 'verification') {
+      const kind = classifyAccountVerificationError(error) ?? 'verify_account'
+      acc.verificationBlockedAt = this.now()
+      acc.verificationKind = kind
+      acc.verificationReason = formatAccountVerificationReason(kind)
+      acc.lastError = acc.verificationReason
+      this.opts.log?.(
+        `account "${accountId}" paused from automatic rotation (Google account verification/eligibility required: ${kind})`,
       )
     } else if (category === 'quota') {
       const now = this.now()
@@ -702,6 +753,9 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       acc.geoBlockedUntil = undefined
       acc.tosBlockedAt = undefined
       acc.tosBlockedReason = undefined
+      acc.verificationBlockedAt = undefined
+      acc.verificationKind = undefined
+      acc.verificationReason = undefined
       for (const state of acc.families.values()) {
         state.cooldownUntil = undefined
         state.consecutiveFailures = 0
@@ -762,6 +816,14 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
               ...(acc.tosBlockedReason ? { tosBlockedReason: acc.tosBlockedReason } : {}),
             }
           : {}),
+        ...(acc.verificationBlockedAt !== undefined
+          ? {
+              verificationRequired: true,
+              verificationKind: acc.verificationKind ?? 'verify_account',
+              verificationBlockedAt: acc.verificationBlockedAt,
+              ...(acc.verificationReason ? { verificationReason: acc.verificationReason } : {}),
+            }
+          : {}),
         hasSandboxHome: Boolean(acc.profile.homeDir),
         activeLeases: acc.activeLeases,
         families,
@@ -792,6 +854,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     if (acc.profile.enabled === false) return { kind: 'disabled' }
     if (exclude?.has(acc.profile.id)) return { kind: 'excluded' }
     if (acc.tosBlockedAt !== undefined) return { kind: 'tos' }
+    if (acc.verificationBlockedAt !== undefined) return { kind: 'verification' }
     const blocks: number[] = []
     let kind: AccountBlock['kind'] = 'quota'
     if (acc.geoBlockedUntil !== undefined) {

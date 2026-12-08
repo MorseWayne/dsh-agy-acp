@@ -1,5 +1,6 @@
 // @ts-expect-error runtime React is supplied by the DSH web host
 import React from 'react'
+import { GOOGLE_ACCOUNT_SECURITY_URL } from '../common/account-verification.ts'
 import { LOW_QUOTA_THRESHOLD, type AccountHealthSnapshot, type GeoFenceMode, type QuotaBucketState, type StatusSnapshot } from '../common/types.ts'
 import {
   activeCooldowns,
@@ -14,6 +15,7 @@ import {
   lowQuotaWarnings,
   nextAccountExpiry,
   requestAccountAction,
+  summarizeAccountLastError,
   type AccountActionKind,
 } from './account-display.ts'
 import { refreshAccountAuth } from './panel-actions.ts'
@@ -151,6 +153,7 @@ export const AccountCard = React.memo(function AccountCard({
   const { quota, egress } = account
   const lowWarnings = lowQuotaWarnings(quota, now)
   const flag = accountAttention(account, now, geoFenceMode)
+  const lastErrorSummary = summarizeAccountLastError(account)
   const isBusiness = isBusinessAccount(account)
   const isManagedBusiness = isBusiness && account.source === 'managed'
   const authMethodBadge = formatAuthMethodBadge(account)
@@ -216,10 +219,20 @@ export const AccountCard = React.memo(function AccountCard({
               ? formatEgressBadge(updatedEgress, nextStatus.config?.geoFenceMode).label
               : '出口检测已完成。',
         )
+      } else if (account.verificationRequired) {
+        setFeedback('已解除暂停，账号将重新参与自动轮换。')
+      } else if (account.tosBlocked) {
+        setFeedback('已解除隔离与本地冷却。')
       } else {
         setFeedback('已清除本地冷却，上游配额不变。')
       }
     } catch (error) {
+      if (error && typeof error === 'object' && 'status' in error) {
+        const nextStatus = (error as { status?: StatusSnapshot }).status
+        if (nextStatus && Number.isFinite(nextStatus.updatedAt) && Array.isArray(nextStatus.accounts)) {
+          applyStatus(nextStatus)
+        }
+      }
       // requestAccountAction emits only locally authored messages.
       const failure = error instanceof Error ? error.message : '操作未完成，请重试。'
       setFeedback(action === 'refresh' && quota ? `${failure} 当前显示上次成功查询的结果。` : failure)
@@ -438,17 +451,30 @@ export const AccountCard = React.memo(function AccountCard({
               '删除',
             )
           : null,
-        cooldowns.length > 0 || account.tosBlocked
+        cooldowns.length > 0 || account.tosBlocked || account.verificationRequired
           ? h(
               'button',
               {
                 type: 'button',
                 disabled: !!pending,
-                className: 'agy-acp-btn agy-acp-btn--sm agy-acp-btn--danger',
+                className:
+                  account.tosBlocked || cooldowns.length > 0
+                    ? 'agy-acp-btn agy-acp-btn--sm agy-acp-btn--danger'
+                    : 'agy-acp-btn agy-acp-btn--sm',
                 onClick: () => void act('clear'),
-                'aria-label': `清除 ${panelLabel} 的本地冷却`,
+                'aria-label': account.verificationRequired
+                  ? `解除 ${panelLabel} 的暂停状态`
+                  : `清除 ${panelLabel} 的本地冷却`,
               },
-              pending === 'clear' ? '清除中…' : account.tosBlocked ? '解除隔离与冷却' : '清除本地冷却',
+              pending === 'clear'
+                ? '处理中…'
+                : account.tosBlocked
+                  ? '解除隔离与冷却'
+                  : account.verificationRequired
+                    ? cooldowns.length > 0
+                      ? '解除暂停与冷却'
+                      : '解除暂停'
+                    : '清除本地冷却',
             )
           : null,
       ),
@@ -584,7 +610,7 @@ export const AccountCard = React.memo(function AccountCard({
         )
       : null,
 
-    // Local routing cooldown & TOS alert
+    // Local routing cooldown, TOS & account verification alerts
     account.tosBlocked
       ? h(
           'div',
@@ -595,7 +621,62 @@ export const AccountCard = React.memo(function AccountCard({
           },
           '风控/TOS 隔离中：已停止调度与自动切号，以防连坐封禁；核查后可点击「解除隔离与冷却」。',
         )
-      : null,
+      : account.verificationRequired
+        ? h(
+            'div',
+            {
+              role: 'alert',
+              className: 'agy-acp-notice agy-acp-notice--warn',
+              style: {
+                marginTop: '10px',
+                marginBottom: 0,
+                padding: '9px 11px',
+                fontSize: '12px',
+                display: 'grid',
+                gap: '6px',
+              },
+            },
+            h(
+              'strong',
+              { style: { fontSize: '12.5px' } },
+              account.verificationKind === 'license_required'
+                ? '账号无有效使用许可（#3501 · 已暂停自动轮换，不影响其他正常账号）'
+                : '需要验证 Google 账号（已暂停自动轮换，不影响其他正常账号）',
+            ),
+            h(
+              'div',
+              null,
+              account.verificationKind === 'license_required'
+                ? 'Google 返回此账号暂无有效的 Antigravity 使用许可或资格。请核查账号许可后，点击「刷新配额」「重新登录」或「解除暂停」恢复。'
+                : 'Google 要求先完成账号身份/安全验证才能继续使用。请在浏览器登录该 Google 账号完成验证后，回来点击「刷新配额」或「重新登录」自动恢复。',
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' } },
+              h(
+                'a',
+                {
+                  href: GOOGLE_ACCOUNT_SECURITY_URL,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  className: 'agy-acp-btn agy-acp-btn--sm',
+                  style: { textDecoration: 'none' },
+                },
+                '前往 Google 账号安全页验证',
+              ),
+            ),
+          )
+        : lastErrorSummary
+          ? h(
+              'div',
+              {
+                role: 'status',
+                className: 'agy-acp-notice agy-acp-notice--warn',
+                style: { marginTop: '10px', marginBottom: 0, padding: '7px 10px', fontSize: '12px' },
+              },
+              lastErrorSummary,
+            )
+          : null,
     cooldowns.length > 0
       ? h(
           'div',
@@ -607,7 +688,7 @@ export const AccountCard = React.memo(function AccountCard({
             ...cooldowns.map(({ family, until }) => h('li', { key: family }, `${family} · 冷却至 ${localTime(until)}`)),
           ),
         )
-      : !account.tosBlocked
+      : !account.tosBlocked && !account.verificationRequired
         ? h(
             'div',
             { className: 'agy-acp-caption', style: { marginTop: '6px' } },
@@ -678,7 +759,7 @@ export const AccountCard = React.memo(function AccountCard({
             ),
     ),
 
-    feedback || (!quota && autoQuotaError)
+    feedback || (!quota && !account.verificationRequired && autoQuotaError)
       ? h(
           'div',
           { role: 'status', 'aria-live': 'polite', className: 'agy-acp-caption', style: { marginTop: '8px' } },

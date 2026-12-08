@@ -2,6 +2,11 @@ import { lstatSync, realpathSync, type Stats } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isGeoUnsupportedError } from '../common/geo.ts'
+import {
+  accountVerificationErrorCode,
+  classifyAccountVerificationError,
+  formatAccountVerificationReason,
+} from '../common/account-verification.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type { AcpRpcError } from './client.ts'
 import type { AcpUsage, SessionPromptResult } from './protocol.ts'
@@ -42,8 +47,8 @@ const INLINE_WARNING_RE = /^⚠\s+((?:[A-Z_]+ \(code \d{3}\):|Error \d{3}, Messa
 const QUOTA_EXHAUSTED_RE = /\breason:QUOTA_EXHAUSTED\b/i
 const INVALID_THINKING_SIGNATURE_RE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/
-const TOS_VIOLATION_RE =
-  /\b(?:tos[_ -]?violation|validation_required|account_restricted|abuse_detected)\b/i
+const HARD_TOS_VIOLATION_RE = /\b(?:tos[_ -]?violation|account_restricted|abuse_detected)\b/i
+const VALIDATION_REQUIRED_RE = /\bvalidation_required\b/i
 const RESET_TIMESTAMP_RE = /\bquotaResetTimeStamp:([^\s\]]+)/
 const RESET_DELAY_RE = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=$|[\s\]])/
 const RETRY_DELAY_RE = /\bretryDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=$|[\s\]])/
@@ -65,6 +70,7 @@ export type TurnOutcomeFailureKind =
   | 'thinking_signature_corrupt'
   | 'geo'
   | 'tos'
+  | 'account_verification'
   | 'provider_error'
 
 export interface TurnOutcomeFailure {
@@ -202,12 +208,24 @@ export function evaluateTurnOutcome(
   const apiError = API_ERROR_RE.exec(text) ?? matchStatusError(text)
   const resetAt = extractResetAtMs(text, nowMs)
 
-  if (TOS_VIOLATION_RE.test(text)) {
+  const verificationKind = classifyAccountVerificationError(text)
+  const isTos = HARD_TOS_VIOLATION_RE.test(text) || (VALIDATION_REQUIRED_RE.test(text) && !verificationKind)
+  if (isTos) {
     return {
       kind: 'tos',
       code: 'TOS_VIOLATION',
       message: sanitizeDiagnosticText(apiError?.[2] ?? text, 240) || 'TOS_VIOLATION',
       retryable: false,
+      sessionBroken: true,
+    }
+  }
+
+  if (verificationKind) {
+    return {
+      kind: 'account_verification',
+      code: accountVerificationErrorCode(verificationKind),
+      message: formatAccountVerificationReason(verificationKind),
+      retryable: true,
       sessionBroken: true,
     }
   }

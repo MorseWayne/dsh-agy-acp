@@ -24,6 +24,13 @@ import { mapContextUsage } from '../acp/usage.ts'
 import { callUsageToTokenUsage, TranscriptUsageTailer } from '../acp/transcript-usage.ts'
 import { stepToolSchemas, type McpToolView } from '../common/mcp-step.ts'
 import { defaultEffort, effortLabel } from '../common/effort.ts'
+import {
+  AccountVerificationError,
+  accountVerificationErrorCode,
+  classifyAccountVerificationError,
+  formatAccountVerificationReason,
+  isAccountVerificationError,
+} from '../common/account-verification.ts'
 import { enforcesGeoFence, isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import {
@@ -301,6 +308,7 @@ export class AcpAdapter extends LlmAdapter {
     let crashRetried = recoveryPolicy !== undefined
     let nextBlockIndex = 0
     let lastEgressBlockedError: EgressBlockedError | null = null
+    let lastVerificationError: AccountVerificationError | null = null
     const maxAccounts = this.deps.pool.enabledAccountCount()
     const maxIterations = maxAccounts + 2
     const retryUnsupported = (err: UnsupportedModelError) => {
@@ -348,6 +356,41 @@ export class AcpAdapter extends LlmAdapter {
             reason: {
               kind: 'error',
               failure: { code: 'ACP_ERROR', message: err.message },
+            },
+          }
+          return
+        }
+        if (err instanceof AccountVerificationError && !options.signal?.aborted) {
+          lastVerificationError = err
+          const alreadyTried = triedAccounts.has(err.accountId)
+          triedAccounts.add(err.accountId)
+          if (!alreadyTried && triedAccounts.size < maxAccounts && !this.deps.pool.isStrictModelRoute?.(requestedModel)) {
+            this.deps.log?.(
+              `account "${err.accountId}" requires Google verification (${err.verificationKind}), failing over (${triedAccounts.size}/${maxAccounts} tried)`,
+            )
+            continue
+          }
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: err.code,
+                message: `[需验证账号] 账号“${err.accountId}”：${err.message}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
+              },
+            },
+          }
+          return
+        }
+        if (lastVerificationError && err instanceof Error && /No healthy accounts available/i.test(err.message)) {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: lastVerificationError.code,
+                message: `[需验证账号] 账号“${lastVerificationError.accountId}”：${lastVerificationError.message}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
+              },
             },
           }
           return
@@ -446,11 +489,12 @@ export class AcpAdapter extends LlmAdapter {
         const isGeoErr =
           isGeoUnsupportedError(firstItem.error) ||
           (firstItem.error instanceof LlmError && firstItem.error.code === 'ACP_GEO_UNSUPPORTED')
-        if (!isTosErr && !this.deps.pool.isStrictModelRoute?.(targetModel) && (isQuotaOrRateLimitError(firstItem.error) || isGeoErr)) {
+        const isVerErr = isAccountVerificationError(firstItem.error)
+        if (!isTosErr && !this.deps.pool.isStrictModelRoute?.(targetModel) && (isQuotaOrRateLimitError(firstItem.error) || isGeoErr || isVerErr)) {
           triedAccounts.add(session.accountId)
           if (triedAccounts.size < maxAccounts) {
             this.deps.log?.(
-              `account "${session.accountId}" hit ${isGeoErr ? 'geo-restriction' : 'quota/rate-limit'} on "${targetModel}", failing over (${triedAccounts.size}/${maxAccounts} tried)`,
+              `account "${session.accountId}" hit ${isGeoErr ? 'geo-restriction' : isVerErr ? 'account-verification' : 'quota/rate-limit'} on "${targetModel}", failing over (${triedAccounts.size}/${maxAccounts} tried)`,
             )
             rec.releaseRecording()
             await this.deps.pool.closeSession(sessionKey)
@@ -579,6 +623,19 @@ export class AcpAdapter extends LlmAdapter {
               finishGeoFailure(new Error(`${hiddenFailure.code}: ${hiddenFailure.message}`), noAccountFailover)
               return
             }
+            if (hiddenFailure.kind === 'account_verification') {
+              const kind = classifyAccountVerificationError(hiddenFailure) ?? 'verify_account'
+              const verCode = accountVerificationErrorCode(kind)
+              const verErr = acpError(
+                `[需验证账号] 账号“${session.accountId}”：${formatAccountVerificationReason(kind)}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
+                verCode,
+              )
+              this.deps.pool.reportAccountFailure(session.accountId, targetModel, verErr, { code: verCode })
+              if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
+              cleanupTurn()
+              rec.fail(verErr, noAccountFailover)
+              return
+            }
             if (hiddenFailure.sessionBroken) {
               // Saved thinking signature corrupted: permanently broken native session, evict so next turn rebuilds cleanly.
               this.deps.log?.(`evicting corrupted ACP session "${sessionKey}" (${hiddenFailure.code})`)
@@ -654,6 +711,15 @@ export class AcpAdapter extends LlmAdapter {
             error = acpError(
               `[风控熔断] 账号“${session.accountId}”触发上游服务条款/账号风控限制（TOS_VIOLATION）。已立即本地隔离该账号并中止自动切换备用账号，以防连坐封禁；请排查请求内容与账号状态后在控制台手动解除隔离。`,
               'ACP_TOS_VIOLATION',
+            )
+          } else if (!(err instanceof AcpProcessExitError) && isAccountVerificationError(error)) {
+            const kind = classifyAccountVerificationError(error)!
+            const verCode = accountVerificationErrorCode(kind)
+            this.deps.pool.reportAccountFailure(session.accountId, targetModel, error, { code: verCode })
+            forceInvalidate = true
+            error = acpError(
+              `[需验证账号] 账号“${session.accountId}”：${formatAccountVerificationReason(kind)}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
+              verCode,
             )
           } else if (!(err instanceof AcpProcessExitError) && isGeoUnsupportedError(error)) {
             finishGeoFailure(error)
@@ -772,6 +838,12 @@ export class AcpAdapter extends LlmAdapter {
           error = acpError(
             '[风控熔断] 账号触发上游服务条款/账号风控限制（TOS_VIOLATION）。已本地隔离该账号并中止自动切号；请核查账号状态后手动解除隔离。',
             'ACP_TOS_VIOLATION',
+          )
+        } else if (isAccountVerificationError(error)) {
+          const kind = classifyAccountVerificationError(error)!
+          error = acpError(
+            `[需验证账号] ${formatAccountVerificationReason(kind)}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
+            accountVerificationErrorCode(kind),
           )
         } else if (isGeoUnsupportedError(error)) {
           error = acpError(

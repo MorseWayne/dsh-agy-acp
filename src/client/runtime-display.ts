@@ -29,6 +29,9 @@ export function recoveryCapability(caps?: AcpCapabilitiesSnapshot): string {
 export function accountAttention(account: AccountHealthSnapshot, at: number, mode: GeoFenceMode = 'block'): string {
   if (!account.enabled) return ''
   if (account.tosBlocked) return '风控隔离'
+  if (account.verificationRequired) {
+    return account.verificationKind === 'license_required' ? '无有效许可' : '需验证账号'
+  }
   if (mode !== 'off' && account.egress?.status === 'unsupported') return '上次检测出口受限'
   if (mode !== 'off' && (account.egress?.status === 'error' || account.egress?.status === 'unknown')) return '出口待核查'
   if (activeCooldowns(account.families, at).length) return '本地冷却'

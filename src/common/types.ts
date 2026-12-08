@@ -18,6 +18,8 @@ export interface ModelAccountRoutingConfig {
   models?: Record<string, AccountRouteRule>
 }
 
+import type { AccountVerificationKind } from './account-verification.ts'
+
 export type AccountSource = 'host' | 'managed'
 
 export type AccountAuthStatus = 'logged_in' | 'not_logged_in' | 'unknown'
@@ -122,6 +124,10 @@ export interface AccountHealthSnapshot extends AccountAuthMetadata {
   tosBlocked?: boolean
   tosBlockedAt?: number
   tosBlockedReason?: string
+  verificationRequired?: boolean
+  verificationKind?: AccountVerificationKind
+  verificationBlockedAt?: number
+  verificationReason?: string
   id: string
   label: string
   enabled: boolean

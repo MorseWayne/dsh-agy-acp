@@ -2,6 +2,13 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.6.0] - 2026-12-08
+
+- Classify Google account identity verification and missing-license (`#3501`) rejections separately from TOS quarantine across chat turns, session startup, auxiliary calls, model catalog probes, and quota refreshes without leaking raw sign-in URLs or stderr.
+- Pause only the affected account from automatic rotation when verification or license eligibility is required while letting healthy accounts continue serving and taking over requests automatically; restore rotation automatically after a successful quota refresh, re-login, or manual resume.
+- Upgrade account cards, `/agy-acp status`, and HTTP 403 quota refresh feedback with actionable verification/license banners, a direct Google account security link, a one-click resume action, and safe categorized summaries for ordinary request failures.
+- Widen `@deepseek-ai/dsh-*` `peerDependencies` to `^0.2.3-alpha.4` to match `engines.dsh`.
+
 ## [2.5.1] - 2026-12-08
 
 - Declare `"engines": { "dsh": "^0.2.3-alpha.4" }` in `package.json` so DSH plugin compatibility checks and community market indexes (such as `awesome-dsh-plugin`) recognize the supported DSH version range directly.

@@ -159,6 +159,19 @@ async function handleRequest(id, method, params) {
   }
 
   if (method === 'session/new') {
+    if (process.env.FAKE_FORCE_VERIFY_SESSION_NEW === '1') {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message:
+            process.env.FAKE_FORCE_VERIFY_MESSAGE ||
+            'Eligibility check failed: Verify your account to continue (https://accounts.google.com/v3/signin?secret=xyz)',
+        },
+      })
+      return
+    }
     const catalogProbe = process.argv.includes('--test-catalog-probe')
     const sessionId = catalogProbe ? 'catalog-probe' : `sess_${nextSessionSeq++}`
     const systemAppend = params?._meta?.antigravity?.systemPrompt?.append ?? null
@@ -1065,6 +1078,20 @@ async function handleRequest(id, method, params) {
       })
       send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
       setTimeout(() => process.exit(1), 40)
+      return
+    }
+
+    if (process.env.FAKE_FORCE_VERIFY_PROMPT === '1') {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: 403,
+          message:
+            process.env.FAKE_FORCE_VERIFY_MESSAGE ||
+            'HTTP 403 VALIDATION_REQUIRED: Verify your account to continue at https://accounts.google.com/signin/v2?token=secret',
+        },
+      })
       return
     }
 

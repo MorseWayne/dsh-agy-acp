@@ -45,6 +45,12 @@ function summarizeAccountLine(account: AccountHealthSnapshot, now: number): stri
 
   if (account.tosBlocked) {
     parts.push('风控隔离(TOS)')
+  } else if (account.verificationRequired) {
+    parts.push(
+      account.verificationKind === 'license_required'
+        ? '无有效许可(#3501·已暂停轮换)'
+        : '需验证账号(已暂停轮换)',
+    )
   }
 
   const activeCooldowns = Object.entries(account.families).filter(

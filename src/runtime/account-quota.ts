@@ -3,6 +3,11 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import {
+  classifyAccountVerificationError,
+  formatAccountVerificationQuotaError,
+  type AccountVerificationKind,
+} from '../common/account-verification.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import type { AccountAuthMethod, AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../common/types.ts'
 import { fetchViaEnvProxy } from './egress-guard.ts'
@@ -11,7 +16,13 @@ import { createPrivateProcessTemp } from './session-cleanup.ts'
 export const BUSINESS_QUOTA_UNAVAILABLE = '企业号不适用个人配额直查'
 
 export class AccountQuotaError extends Error {
-  constructor(message: string, readonly status = 502) { super(message) }
+  constructor(
+    message: string,
+    readonly status = 502,
+    readonly verificationKind?: AccountVerificationKind,
+  ) {
+    super(message)
+  }
 }
 
 const execute = promisify(execFile)
@@ -83,6 +94,10 @@ export function parseQuotaOutput(stdout: string, requestedAtMs = Date.now()): Ac
       groups.push(group)
     }
     if (groups.some(g => g.fiveHour || g.sevenDay)) return groups
+  }
+  const verificationKind = classifyAccountVerificationError(stdout)
+  if (verificationKind) {
+    throw new AccountQuotaError(formatAccountVerificationQuotaError(verificationKind), 403, verificationKind)
   }
   throw new AccountQuotaError('agy 未返回可识别的配额读数')
 }
@@ -265,6 +280,8 @@ export async function readDirectAccountQuota(
     'User-Agent': buildDirectUserAgent(),
   }
 
+  let observedVerification: AccountVerificationKind | null = null
+
   const fetchOperation = async (
     operation: 'retrieveUserQuotaSummary' | 'fetchAvailableModels',
     parser: (data: unknown, requestedAtMs: number) => AccountQuotaGroup[],
@@ -283,6 +300,10 @@ export async function readDirectAccountQuota(
             timeoutMs: 8_000,
             signal,
           })
+          if (res.statusCode === 400 || res.statusCode === 403) {
+            const kind = classifyAccountVerificationError(res.body)
+            if (kind) observedVerification = observedVerification ?? kind
+          }
           if ((res.statusCode >= 300 && res.statusCode < 400) || res.statusCode === 401 || res.statusCode === 403) return null
           if (res.statusCode < 200 || res.statusCode >= 300) return []
           return parser(JSON.parse(res.body), requestedAt)
@@ -314,9 +335,19 @@ export async function readDirectAccountQuota(
   }
 
   const summary = await fetchOperation('retrieveUserQuotaSummary', parseDirectQuotaSummary)
-  if (summary === null || summary.length > 0) return summary
+  if (summary && summary.length > 0) return summary
+  if (summary === null) {
+    if (observedVerification) {
+      throw new AccountQuotaError(formatAccountVerificationQuotaError(observedVerification), 403, observedVerification)
+    }
+    return null
+  }
   const models = await fetchOperation('fetchAvailableModels', parseDirectModelsQuota)
-  return models?.length ? models : null
+  if (models?.length) return models
+  if (observedVerification) {
+    throw new AccountQuotaError(formatAccountVerificationQuotaError(observedVerification), 403, observedVerification)
+  }
+  return null
 }
 
 /** argv is prepared by the host's read-only sandbox; never retry it unconfined. */
@@ -334,8 +365,16 @@ async function runCommand(argv: string[], env: NodeJS.ProcessEnv | undefined, cw
     launched = true
     run.child.stdin?.end()
     stdout = (await run).stdout
-  } catch {
+  } catch (err) {
     if (!launched) temp.cleanup()
+    const execErr = err as { stdout?: unknown; stderr?: unknown; message?: unknown } | null
+    const combined = [execErr?.stdout, execErr?.stderr, execErr?.message]
+      .filter((part): part is string => typeof part === 'string' && part.length > 0)
+      .join('\n')
+    const verificationKind = classifyAccountVerificationError(combined)
+    if (verificationKind) {
+      throw new AccountQuotaError(formatAccountVerificationQuotaError(verificationKind), 403, verificationKind)
+    }
     // execFile errors may include the full command, stderr, proxy URL or login details.
     throw new AccountQuotaError('agy 配额查询失败或超时，请检查对应账号的 CLI 登录环境')
   }

@@ -273,6 +273,12 @@ export const AccountsPanel = React.memo(function AccountsPanel({
         })
         .catch(error => {
           if (!mountedRef.current) return
+          if (error && typeof error === 'object' && 'status' in error) {
+            const nextStatus = (error as { status?: StatusSnapshot }).status
+            if (nextStatus && Number.isFinite(nextStatus.updatedAt) && Array.isArray(nextStatus.accounts)) {
+              applyStatus(nextStatus)
+            }
+          }
           const msg = error instanceof Error ? error.message : '自动获取配额失败，可点击「刷新配额」重试。'
           setAutoQuotaErrors((prev: Record<string, string>) => ({ ...prev, [id]: msg }))
         })

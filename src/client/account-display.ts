@@ -1,4 +1,7 @@
 import {
+  formatAccountVerificationQuotaError,
+} from '../common/account-verification.ts'
+import {
   LOW_QUOTA_THRESHOLD,
   type AccountAuthMethod,
   type AccountEgressSnapshot,
@@ -43,6 +46,7 @@ export function nextAccountExpiry(account: AccountHealthSnapshot, now: number): 
 }
 
 const refreshFailureByStatus: Record<number, string> = {
+  403: formatAccountVerificationQuotaError('verify_account'),
   404: '账号不存在，请检查账号配置。',
   409: '该账号的查询环境不可用，请检查启用状态与凭据隔离设置。',
   451: '当前网络出口位于受限地区，已在本地拦截配额查询以防触发风控。',
@@ -216,6 +220,32 @@ export function formatAccountAuthOutcome(
     : `账号「${label}」已完成 Google 登录！`
 }
 
+/**
+ * Maps an account's last error into a safe, locally authored Chinese summary.
+ * Never echoes arbitrary upstream error strings into the DOM.
+ */
+export function summarizeAccountLastError(
+  account: Pick<AccountHealthSnapshot, 'enabled' | 'tosBlocked' | 'verificationRequired' | 'lastError'>,
+): string | null {
+  if (!account.enabled || account.tosBlocked || account.verificationRequired || !account.lastError) {
+    return null
+  }
+  const msg = account.lastError
+  if (/\b(?:unauthenticated|not\s+logged\s+in|login\s+required|invalid_grant|401|authentication\s+(?:required|failed|expired))\b/i.test(msg)) {
+    return '最近请求失败：账号登录状态已失效或未授权，请点击「重新登录」。'
+  }
+  if (/\b(?:429|resource_exhausted|quota|rate\s*limit|too\s+many\s+requests|overloaded)\b/i.test(msg)) {
+    return '最近请求失败：上游配额不足或触发限流，请稍后重试或等待冷却结束。'
+  }
+  if (/\b(?:timeout|timed\s*out)\b|超时/i.test(msg)) {
+    return '最近请求失败：上游响应超时，请检查网络连接或代理状态。'
+  }
+  if (/\b(?:econnrefused|enotfound|etimedout|econnreset|socket|proxy|407|fetch\s+failed)\b/i.test(msg)) {
+    return '最近请求失败：网络或代理连接异常，请检查代理配置或点击「检测出口」。'
+  }
+  return '最近请求失败：请点击「刷新配额」或检查账号登录与网络状态。'
+}
+
 export const AUTO_QUOTA_TTL_MS = 3 * 60_000
 export const AUTO_QUOTA_RETRY_COOLDOWN_MS = 60_000
 
@@ -227,7 +257,12 @@ export function shouldAutoFetchQuota(
   ttlMs = AUTO_QUOTA_TTL_MS,
 ): boolean {
   if (!agyFound || !account.enabled || account.quotaRefreshUnavailable || isBusinessAccount(account)) return false
-  if (account.authStatus === 'not_logged_in' || account.tosBlocked || account.egress?.status === 'unsupported') {
+  if (
+    account.authStatus === 'not_logged_in' ||
+    account.tosBlocked ||
+    account.verificationRequired ||
+    account.egress?.status === 'unsupported'
+  ) {
     return false
   }
   const quota = account.quota
@@ -252,6 +287,7 @@ export async function requestAccountAction(
       : action === 'egress'
         ? '出口检测失败，请稍后重试。'
         : '本地冷却未能清除，请重试。'
+  let updatedStatus: StatusSnapshot | undefined
   try {
     const endpoint =
       action === 'refresh'
@@ -271,12 +307,28 @@ export async function requestAccountAction(
       const { status } = await response.json() as { status?: StatusSnapshot }
       if (status && Number.isFinite(status.updatedAt) && Array.isArray(status.accounts)) return status
     } else if (action === 'refresh') {
-      failure = refreshFailureByStatus[response.status] ?? failure
+      if (response.status === 403) {
+        let code = ''
+        try {
+          const body = await response.json() as { code?: unknown; status?: StatusSnapshot }
+          if (typeof body?.code === 'string') code = body.code
+          if (body?.status && Number.isFinite(body.status.updatedAt) && Array.isArray(body.status.accounts)) {
+            updatedStatus = body.status
+          }
+        } catch { /* keep locally authored 403 message */ }
+        failure = formatAccountVerificationQuotaError(
+          code === 'ACCOUNT_LICENSE_REQUIRED' ? 'license_required' : 'verify_account',
+        )
+      } else {
+        failure = refreshFailureByStatus[response.status] ?? failure
+      }
     } else if (action === 'egress') {
       failure = egressFailureByStatus[response.status] ?? failure
     }
   } catch { /* use the same safe failure for network and malformed replies */ }
-  throw new Error(failure)
+  const err = new Error(failure) as Error & { status?: StatusSnapshot }
+  if (updatedStatus) err.status = updatedStatus
+  throw err
 }
 
 export async function requestAllAccountsEgressCheck(request = fetch): Promise<StatusSnapshot> {

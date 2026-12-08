@@ -9,6 +9,13 @@ import { transcriptCandidates } from '../acp/transcript-usage.ts'
 import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
 import type { McpToolView } from '../common/mcp-step.ts'
 import { resolveModelAccountRoute } from '../common/account-routing.ts'
+import {
+  AccountVerificationError,
+  accountVerificationErrorCode,
+  classifyAccountVerificationError,
+  formatAccountVerificationReason,
+  isAccountVerificationError,
+} from '../common/account-verification.ts'
 import { enforcesGeoFence, isGeoUnsupportedError } from '../common/geo.ts'
 import { sanitizeDiagnosticText } from '../common/sanitize.ts'
 import {
@@ -580,6 +587,16 @@ export class AcpSessionPool extends EventEmitter {
         this.applySampleToScheduler(id, sample)
       }
       this.emitStatus()
+    } catch (err) {
+      if (!signal.aborted) {
+        if (err instanceof AccountQuotaError && err.verificationKind) {
+          this.reportAccountFailure(id, '', err, { code: accountVerificationErrorCode(err.verificationKind) })
+        } else if (isAccountVerificationError(err)) {
+          const kind = classifyAccountVerificationError(err)!
+          this.reportAccountFailure(id, '', err, { code: accountVerificationErrorCode(kind) })
+        }
+      }
+      throw err
     } finally { lease.release() }
   }
 
@@ -1393,6 +1410,12 @@ export class AcpSessionPool extends EventEmitter {
     } catch (err) {
       client?.dispose()
       if (!preserve || !this.owns(existing)) this.deps.onSessionClosed?.(key)
+      if (lease && !opening.signal.aborted && isAccountVerificationError(err)) {
+        const kind = classifyAccountVerificationError(err)!
+        const wrapped = err instanceof AccountVerificationError ? err : new AccountVerificationError(lease.accountId, kind)
+        this.reportAccountFailure(lease.accountId, model, wrapped, { code: wrapped.code })
+        throw wrapped
+      }
       throw err
     } finally { unlinkGeneration?.(); opening.signal.removeEventListener('abort', stopOpening); this.opening.delete(key); lease?.release() }
   }
@@ -1656,6 +1679,16 @@ export class AcpSessionPool extends EventEmitter {
           this.reportAccountFailure(lease.accountId, usageModel, err)
           throw err
         }
+        if (isAccountVerificationError(err)) {
+          const kind = classifyAccountVerificationError(err)!
+          const wrapped = err instanceof AccountVerificationError ? err : new AccountVerificationError(lease.accountId, kind)
+          this.reportAccountFailure(lease.accountId, usageModel, wrapped, { code: wrapped.code })
+          triedAccounts.add(lease.accountId)
+          if (triedAccounts.size < maxAccounts && !this.isStrictModelRoute(usageModel) && !runSignal.aborted) {
+            continue
+          }
+          throw wrapped
+        }
         if (err instanceof UnsupportedModelError) {
           triedAccounts.add(lease.accountId)
           if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
@@ -1918,7 +1951,7 @@ export class AcpSessionPool extends EventEmitter {
             clearTimeout(this.catalogRetry)
             this.catalogRetry = undefined
           }
-          const retryable = !tosError && errors.some(err => !(err instanceof EgressBlockedError) && !isGeoUnsupportedError(err))
+          const retryable = !tosError && errors.some(err => !(err instanceof EgressBlockedError) && !isGeoUnsupportedError(err) && !isAccountVerificationError(err))
           const delay = retryable ? [5_000, 30_000, 60_000][this.catalogRetryCount] : undefined
           if (delay !== undefined && !this.catalogRetry) {
             this.catalogRetryCount++
@@ -2103,7 +2136,7 @@ export class AcpSessionPool extends EventEmitter {
     } catch (err) {
       signal.throwIfAborted()
       if (target.verification || lease.accountId !== accountId) throw err
-      if (isTosViolationError(err) || isAuthFailureError(err)) this.reportAccountFailure(accountId, '', err)
+      if (isTosViolationError(err) || isAccountVerificationError(err) || isAuthFailureError(err)) this.reportAccountFailure(accountId, '', err)
       if (isGeoUnsupportedError(err)) this.recordGeoRejection(accountId, lease.env, false)
       throw err
     } finally {
@@ -2354,7 +2387,7 @@ function isNoHealthyAccounts(err: unknown): boolean {
 }
 
 function canReplaceUnrestorableSession(err: unknown): boolean {
-  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isGeoUnsupportedError(err)) return false
+  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isAccountVerificationError(err) || isGeoUnsupportedError(err)) return false
   // JSON-RPC method not found, or the peer explicitly says the native session is absent.
   // In particular, process exits, timeouts, internal errors and EROFS are not evidence of loss.
   return err.code === -32601 ||
@@ -2362,7 +2395,7 @@ function canReplaceUnrestorableSession(err: unknown): boolean {
 }
 
 function canFallbackFromResumeToLoad(err: unknown): boolean {
-  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isGeoUnsupportedError(err)) return false
+  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isAccountVerificationError(err) || isGeoUnsupportedError(err)) return false
   // agy `session/resume` checks only its local summary store and returns -32603 directing callers
   // to retry via `session/load`, which checks trajectory storage and distinguishes missing (-32002)
   // from operational failures (such as EROFS).
@@ -2394,6 +2427,10 @@ function withModelSelector(options: AcpConfigOption[], previous: AcpConfigOption
 export function formatCatalogProbeError(err: unknown): string {
   if (isTosViolationError(err)) {
     return '[风控熔断] 账号触发上游服务条款/账号风控限制（TOS_VIOLATION），已本地隔离并暂停自动重试与切号；请核查账号状态后再手动解除隔离。'
+  }
+  const verificationKind = classifyAccountVerificationError(err)
+  if (verificationKind) {
+    return `[需验证账号] ${formatAccountVerificationReason(verificationKind)}；已暂停该账号自动轮换，不影响其他正常账号。`
   }
   if (err instanceof EgressBlockedError) {
     return sanitizeDiagnosticText(err.message, 260)
