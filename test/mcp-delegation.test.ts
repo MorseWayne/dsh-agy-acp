@@ -37,7 +37,9 @@ function createDelegationHarness(readImage?: ReadPromptImage, withWriteTool = fa
   })
   const runs = new AcpRunStore()
   const bridges = new Map<string, ReverseMcpBridge>()
-  const dshTools = [
+  const dshTools: { name: string; description: string; parameters: {
+    type: string; properties: Record<string, { type: string }>; additionalProperties?: boolean
+  } }[] = [
     ...(withWriteTool ? [{ name: 'ops_write_file', description: 'Fixture write', parameters: { type: 'object',
       properties: { Path: { type: 'string' }, Content: { type: 'string' } } } }] : []),
     ...(readImage ? [{ name: 'read_image', description: 'Read fixture image', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } }] : []),
@@ -313,6 +315,67 @@ for (const { scenario, tool, isError, kind } of [
     assert.equal(reason && 'failure' in reason ? reason.failure?.code : undefined, code)
   })
 }
+
+for (const order of ['WRAPPER_FIRST', 'HOST_FIRST']) test(`execute proxy emits one real call: ${order}`, { timeout: 10_000 }, async t => {
+  const h = createDelegationHarness()
+  t.after(() => h.dispose())
+  h.dshTools.push({ name: 'local_agent_status', description: 'Fixture agent status', parameters: { type: 'object', properties: {} } })
+  const history: unknown[] = [fixtureUser(`DELEGATE_MCP_EXECUTE_PROXY ${order}`)]
+  const tools = [...h.dshTools, { name: MIRROR_TOOL_NAME, description: '', parameters: { type: 'object' } }]
+  const stream = () => collectChunks(h.adapter.stream({ provider: PROVIDER_ID, model: 'gemini-4-neon',
+    sessionId: 'execute-proxy', messages: history, tools } as unknown as GenerateOptions))
+  const calls = (chunks: StreamChunk[]) => chunks.flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+  const first = calls(await stream())
+  assert.deepEqual(first.map(c => c.name), ['local_agent_status'])
+  assert.deepEqual(JSON.parse(first[0]!.arguments), {})
+  history.push({ role: 'assistant', content: first }, { role: 'tool', toolCallId: first[0]!.id, content: [{ type: 'text', text: 'ready' }] })
+  const last = await stream()
+  assert.deepEqual(calls(last), [])
+  assert.equal(last.flatMap(c => c.type === 'text-delta' ? [c.text] : []).join(''), 'ready')
+  assert.equal(last.find(c => c.type === 'finish')?.reason.kind, 'stop')
+})
+
+test('execute proxy detection is recording-only and requires an unambiguous outer envelope', async () => {
+  const input = { ServerName: 'dsh-tools', ToolName: 'bash', Arguments: { command: 'pwd' } }
+  const frame = { sessionUpdate: 'tool_call' as const, toolCallId: 'proxy', kind: 'execute', name: 'call_mcp_tool', rawInput: input }
+  const record = (overrides: Partial<typeof frame> & { args?: Record<string, unknown> }, delegates = true) => {
+    const rec = new AcpRunStore().create('fixture')
+    rec.delegatesMcp = delegates
+    rec.pushUpdate({ ...frame, ...overrides })
+    return rec.isSuppressedMcpTool('proxy')
+  }
+  assert.equal(record({}), true) // A nested command is an argument to DSH, not an outer shell command.
+  assert.equal(record({ rawInput: undefined, args: input }), true)
+  assert.equal(record({}, false), false)
+  for (const rawInput of [{ ...input, ServerName: 'other' }, { ...input, ToolName: 'bad name' }, { ...input, ToolName: '' },
+    ...['CommandLine', 'command', 'cmd', 'script'].map(key => ({ ...input, [key]: 'pwd' }))]) {
+    assert.equal(record({ rawInput }), false)
+  }
+  assert.equal(record({ args: { ...input, CommandLine: 'pwd' } }), false)
+  assert.equal(record({ args: { ...input, ToolName: 'different' } }), false)
+  assert.equal(record({ name: 'run_command' }), false)
+  assert.equal(record({ kind: 'edit' }), false)
+  assert.equal(isDshReverseMcpToolCall(frame), false)
+  const ro: SessionPolicy = { sessionId: 's', mode: 'read-only', approval: 'ask', workspaceRoot: process.cwd(), preset: 'read-only' }
+  const outcome = await decidePermission({ sessionId: 's', toolCall: frame, options: [
+    { optionId: 'ok', kind: 'allow_once', name: 'OK' }, { optionId: 'no', kind: 'reject_once', name: 'No' },
+  ] }, () => ro, async () => assert.fail('read-only execute must remain denied'), new AbortController().signal,
+  undefined, undefined, { hasReverseMcpBridge: true })
+  assert.deepEqual(outcome.outcome, { outcome: 'selected', optionId: 'no' })
+})
+
+test('an execute proxy missing its final frame uses the subsequent host receipt', async () => {
+  const rec = new AcpRunStore().create('execute-receipt')
+  rec.delegatesMcp = true
+  rec.pushUpdate({ sessionUpdate: 'tool_call', toolCallId: 'proxy', kind: 'execute', name: 'call_mcp_tool',
+    rawInput: { ServerName: 'dsh-tools', ToolName: 'local_agent_status', Arguments: {} } })
+  assert.equal(rec.finishReason('end_turn').kind, 'error')
+  const idx = rec.items.length
+  const pending = rec.enqueueMcpCall('local_agent_status', {})
+  rec.resolveMcpCall(idx, { content: [{ type: 'text', text: 'ready' }], isError: false })
+  await pending
+  assert.equal(rec.finishReason('end_turn').kind, 'stop')
+})
 
 test('terminal reverse MCP wrapper can report gateway failure before any host call', () => {
   const rec = new AcpRunStore().create('gateway-failed')

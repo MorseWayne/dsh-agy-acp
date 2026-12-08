@@ -2,6 +2,10 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.6.2] - 2026-12-08
+
+- Fix duplicate tool cards and three-minute stalls when AGY labels a `call_mcp_tool` notification for `dsh-tools` as `execute`. The recorder now shows only the real DSH tool call, whether the notification or the host call arrives first. Permission checks and timeouts are unchanged.
+
 ## [2.6.1] - 2026-12-08
 
 - Move `local_agent_delegate`, `local_agent_status`, `local_agent_result`, and `local_agent_cancel` from on-demand `other_plugins` into the `subagents` replace group so `dsh-team-router` local CLI agent tools are exposed eagerly by default without requiring `dsh_discover_tools` / `dsh_call_tool`.

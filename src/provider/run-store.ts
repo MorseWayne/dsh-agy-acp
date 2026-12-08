@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { TOOL_NAME_RE } from '../common/mcp-tool-policy.ts'
 import type { McpToolView } from '../common/mcp-step.ts'
 import type { FinishReason } from '@deepseek-ai/dsh-llm'
 import { acpFinishReason, type ToolIssue } from './finish-reason.ts'
@@ -92,6 +93,21 @@ function failedReceipt(call: MergedToolCall): boolean {
   return call.status === 'failed' || (call.status === 'completed' && (structuredTerminalExitCode(call) ?? 0) !== 0)
 }
 
+/** Recording only: AGY also labels MCP proxy announcements as `execute`. Never use this for approval. */
+function executeProxyToolName(call: MergedToolCall): string | undefined {
+  if (call.kind !== 'execute' || call.name !== 'call_mcp_tool') return undefined
+  let name: string | undefined
+  for (const source of [call.rawInput, call.args]) {
+    if (source === undefined) continue
+    const input = asRecord(source)
+    if (!input || ['CommandLine', 'command', 'cmd', 'script'].some(key => Object.hasOwn(input, key))) return undefined
+    if (input.ServerName !== 'dsh-tools' || typeof input.ToolName !== 'string' || !TOOL_NAME_RE.test(input.ToolName)) return undefined
+    if (name !== undefined && name !== input.ToolName) return undefined
+    name = input.ToolName
+  }
+  return name
+}
+
 function recordingToolId(id: string): string {
   return id.length > 512 ? `long:${createHash('sha256').update(id).digest('hex')}` : copyBoundedText(id)
 }
@@ -180,7 +196,7 @@ export class AcpRunRecording {
     for (const call of this.toolCalls.values()) {
       let hostReceipt: PendingMcpCall['receipt']
       if (this.suppressedMcpToolCallIds.has(call.toolCallId)) {
-        const queue = hostCalls.get(dshReverseMcpToolName(call) ?? '')
+        const queue = hostCalls.get(executeProxyToolName(call) ?? dshReverseMcpToolName(call) ?? '')
         if (queue) {
           while (queue.cursor < queue.calls.length && queue.calls[queue.cursor]!.itemIndex < call.step) queue.cursor++
           hostReceipt = queue.calls[queue.cursor++]?.receipt
@@ -666,7 +682,7 @@ export class AcpRunRecording {
         this.toolResults.set(merged.step, snapshot)
         this.toolResults.set(idx, snapshot)
       }
-      if (this.delegatesMcp && isDshReverseMcpToolCall(merged)) {
+      if (this.delegatesMcp && (executeProxyToolName(merged) !== undefined || isDshReverseMcpToolCall(merged))) {
         this.suppressedMcpToolCallIds.add(toolCallId)
         this.deferredNativeToolIds.delete(toolCallId)
       }

@@ -534,6 +534,20 @@ async function handleRequest(id, method, params) {
         return
       }
 
+      if (promptText.includes('DELEGATE_MCP_EXECUTE_PROXY')) {
+        const notify = () => sendUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'proxy',
+          name: 'call_mcp_tool', title: 'MCP Tool local_agent_status', kind: 'execute', status: 'in_progress',
+          rawInput: { Arguments: {}, ServerName: 'dsh-tools', ToolName: 'local_agent_status' } })
+        const hostFirst = promptText.includes('HOST_FIRST')
+        if (!hostFirst) notify()
+        const response = await callMcp(1, 'local_agent_status', {})
+        if (hostFirst) notify() // Deterministic: the host has already returned its receipt.
+        sendUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'proxy', status: 'completed' })
+        sendUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: response.result?.content?.[0]?.text } })
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+        return
+      }
+
       if (promptText.includes('DELEGATE_MCP_SINGLE')) {
         sendUpdate(sessionId, {
           sessionUpdate: 'agent_message_chunk',
