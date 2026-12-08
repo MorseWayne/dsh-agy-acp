@@ -169,12 +169,15 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
   },
 ] as const
 
+export const SUBAGENT_REPLACEMENT_GUIDANCE =
+  'When host instructions (such as task-category model routing, smart routing, local-first routing, or Agent Teams) direct you to delegate or coordinate via `local_agent_delegate`, `local_agent_status`, `local_agent_result`, `local_agent_cancel`, `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `team_route_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_local_agent_delegate`, `mcp_dsh-tools_smart_subagent`, or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies, local CLI agents, and cross-provider models take effect.'
+
 export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
   {
     id: 'subagents',
     kind: 'replace',
     label: '子代理与跨 Provider 模型路由',
-    description: '用 DSH subagent 体系替代 agy 原生 invoke_subagent，使任务分类路由与跨模型生效',
+    description: '用 DSH subagent 与本地 CLI Agent 派单体系替代 agy 原生 invoke_subagent，使任务分类路由、本地路由与跨模型生效',
     nativeLabel: 'invoke_subagent / manage_subagents',
     defaultMode: 'replace',
     tools: [
@@ -189,9 +192,12 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
       'team_route_delegate',
       'team_route_status',
       'team_route_cancel',
+      'local_agent_delegate',
+      'local_agent_status',
+      'local_agent_result',
+      'local_agent_cancel',
     ],
-    replacementGuidance:
-      'When host instructions (such as task-category model routing, smart routing, or Agent Teams) direct you to delegate or coordinate via `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `team_route_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_smart_subagent` or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies and cross-provider models take effect.',
+    replacementGuidance: SUBAGENT_REPLACEMENT_GUIDANCE,
   },
   {
     id: 'web_search',

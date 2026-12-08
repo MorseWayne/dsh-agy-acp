@@ -322,6 +322,7 @@ test('buildPromptBlocks stops trailingUsers at tool messages and builds budget-a
   const sysWithBridge = prepareSystemPrompt('Always respond in Chinese.', undefined, { hasBridgedSubagentTools: true })
   assert.ok(sysWithBridge)
   assert.match(sysWithBridge.append, /mcp_dsh-tools_subagent/)
+  assert.match(sysWithBridge.append, /mcp_dsh-tools_local_agent_delegate/)
   assert.match(sysWithBridge.append, /invoke_subagent/)
   assert.notEqual(sysWithBridge.hash, sys.hash)
 

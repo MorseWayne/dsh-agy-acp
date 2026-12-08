@@ -738,6 +738,10 @@ test('ReverseMcpBridge filters overlapping local basic tools while preserving DS
     'wait_agent',
     'send_message',
     'list_subagent_models',
+    'local_agent_delegate',
+    'local_agent_status',
+    'local_agent_result',
+    'local_agent_cancel',
   ]
   for (const name of routingTools) {
     assert.equal(OVERLAPPING_NATIVE_DSH_TOOLS.has(name), false, `${name} must not be filtered as overlapping`)
@@ -814,6 +818,22 @@ test('AcpAdapter injects subagent MCP bridge guidance only when reverse MCP brid
   )
   const textOn = withSubagent.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
   assert.match(textOn, /mcp_dsh-tools_subagent/)
+  assert.match(textOn, /mcp_dsh-tools_local_agent_delegate/)
+
+  // 1b. Standard mode with only local_agent_delegate tool available -> still injects subagents guidance
+  const localAgentSchema = { name: 'local_agent_delegate', description: 'Delegate to local CLI agent', parameters: { type: 'object', properties: {} } }
+  const withLocalAgent = await collectChunks(
+    harness.adapter.stream({
+      provider: PROVIDER_ID,
+      model: 'gemini-4-neon',
+      system: 'Local-first routing is configured.',
+      tools: [mirrorSchema, localAgentSchema, ...harness.dshTools],
+      messages: [fixtureUser('ECHO_SYSTEM local-agent-on')],
+      sessionId: 'sess-local-agent-guidance-on',
+    } as unknown as GenerateOptions),
+  )
+  const textLocalOn = withLocalAgent.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.match(textLocalOn, /mcp_dsh-tools_local_agent_delegate/)
 
   // 2. Standard mode restricted subagent without `subagent` tool -> guidance omits mcp_dsh-tools_subagent
   const withoutSubagent = await collectChunks(

@@ -45,15 +45,19 @@ test('default mcpToolPolicy partitions DSH tools into lossless eager core, on-de
     assert.equal(res.mode, 'eager', `${name} should default to eager`)
   }
 
-  // Subagents and shell jobs -> replace (eager + replacedNative)
+  // Subagents (including local CLI agent delegation) and shell jobs -> replace (eager + replacedNative)
   for (const name of [
     'subagent', 'smart_subagent', 'reviewed_subagent', 'subagent_fork', 'list_agents', 'wait_agent',
     'send_message', 'list_subagent_models', 'team_route_delegate', 'team_route_status', 'team_route_cancel',
+    'local_agent_delegate', 'local_agent_status', 'local_agent_result', 'local_agent_cancel',
     'bash', 'job_output', 'job_list', 'job_kill',
   ]) {
     const res = resolveToolExposure(name, effective)
     assert.equal(res.mode, 'eager', `${name} should default to eager`)
     assert.equal(res.replacedNative, true, `${name} should mark replacedNative`)
+  }
+  for (const name of ['local_agent_delegate', 'local_agent_status', 'local_agent_result', 'local_agent_cancel']) {
+    assert.equal(classifyDshTool(name).id, 'subagents', `${name} should belong to subagents group`)
   }
 
   // Overlapping native basics (including new ops_* file tools) -> off by default
@@ -155,6 +159,26 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
       inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: 'Task prompt.' } }, required: ['prompt'] },
     },
     {
+      name: 'local_agent_delegate',
+      description: 'Delegate a self-contained task to a local CLI agent (Codex or AGY).',
+      inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: 'Task prompt.' } }, required: ['prompt'] },
+    },
+    {
+      name: 'local_agent_status',
+      description: 'Inspect local CLI agent readiness and models.',
+      inputSchema: { type: 'object', properties: { refresh: { type: 'boolean' } } },
+    },
+    {
+      name: 'local_agent_result',
+      description: 'Read a retained local agent turn.',
+      inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, turn: { type: 'integer' } }, required: ['run_id', 'turn'] },
+    },
+    {
+      name: 'local_agent_cancel',
+      description: 'Cancel a running local agent turn.',
+      inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, turn: { type: 'integer' } }, required: ['run_id', 'turn'] },
+    },
+    {
       name: 'workflow',
       description: longWorkflowDesc,
       inputSchema: {
@@ -215,7 +239,17 @@ test('ReverseMcpBridge with toolPolicy keeps eager schemas lossless and serves l
   const tools = (listed.result?.tools as Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>) ?? []
   assert.deepEqual(
     tools.map((x) => x.name),
-    ['mnemon_runtime_memory', 'subagent', 'bash', DSH_DISCOVER_TOOLS_NAME, DSH_CALL_TOOL_NAME],
+    [
+      'mnemon_runtime_memory',
+      'subagent',
+      'local_agent_delegate',
+      'local_agent_status',
+      'local_agent_result',
+      'local_agent_cancel',
+      'bash',
+      DSH_DISCOVER_TOOLS_NAME,
+      DSH_CALL_TOOL_NAME,
+    ],
   )
   const memTool = tools.find((x) => x.name === 'mnemon_runtime_memory')!
   assert.equal(memTool.description, hostTools[0]!.description)
@@ -332,6 +366,19 @@ test('prompt builder injects dynamic replacement guidance and compact lazy tool 
   assert.ok(prepared)
   assert.match(prepared.append, /mcp_dsh-tools_web_search/)
   assert.match(prepared.append, /mcp_dsh-tools_dsh_discover_tools/)
+
+  // Local CLI agent tools alone activate the subagents replacement guidance mentioning mcp_dsh-tools_local_agent_delegate
+  const defaultPolicy = resolveEffectiveMcpToolPolicy()
+  const localAgentOnlyGuidance = buildActiveReplacementGuidance(
+    defaultPolicy,
+    new Set(['local_agent_delegate', 'local_agent_status', 'local_agent_result', 'local_agent_cancel']),
+  )
+  assert.equal(localAgentOnlyGuidance.length, 1)
+  assert.match(localAgentOnlyGuidance[0]!, /local_agent_delegate/)
+  assert.match(localAgentOnlyGuidance[0]!, /local_agent_status/)
+  assert.match(localAgentOnlyGuidance[0]!, /local_agent_result/)
+  assert.match(localAgentOnlyGuidance[0]!, /local_agent_cancel/)
+  assert.match(localAgentOnlyGuidance[0]!, /mcp_dsh-tools_local_agent_delegate/)
 })
 
 test('computeLivePolicyBudget reflects group and override changes in real time', () => {

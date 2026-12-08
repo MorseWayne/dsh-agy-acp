@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { copyBoundedText } from '../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../acp/protocol.ts'
+import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../common/mcp-tool-policy.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../common/types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
@@ -80,8 +81,7 @@ const SYSTEM_BRIDGE_GUIDANCE = [
   `When executing actions, use only the tools actually available in this environment; do not invent unavailable tool names or mention internal mirror tools such as ${MIRROR_TOOL_NAME}.`,
 ].join('\n')
 
-const SUBAGENT_BRIDGE_GUIDANCE =
-  'When host instructions (such as task-category model routing, smart routing, or Agent Teams) direct you to delegate or coordinate via `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `team_route_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_smart_subagent` or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies and cross-provider models take effect.'
+const SUBAGENT_BRIDGE_GUIDANCE = SUBAGENT_REPLACEMENT_GUIDANCE
 
 export function extractSystemPrompt(
   system: string | undefined,

@@ -2,6 +2,11 @@
 
 All notable changes to `@morsewayne/dsh-agy-acp` are documented in this file.
 
+## [2.6.1] - 2026-12-08
+
+- Move `local_agent_delegate`, `local_agent_status`, `local_agent_result`, and `local_agent_cancel` from on-demand `other_plugins` into the `subagents` replace group so `dsh-team-router` local CLI agent tools are exposed eagerly by default without requiring `dsh_discover_tools` / `dsh_call_tool`.
+- Share the `subagents` replacement guidance between `mcp-tool-policy.ts` and `prompt-builder.ts` and explicitly mention `mcp_dsh-tools_local_agent_delegate` alongside DSH subagent tools for local-first routing.
+
 ## [2.6.0] - 2026-12-08
 
 - Classify Google account identity verification and missing-license (`#3501`) rejections separately from TOS quarantine across chat turns, session startup, auxiliary calls, model catalog probes, and quota refreshes without leaking raw sign-in URLs or stderr.
